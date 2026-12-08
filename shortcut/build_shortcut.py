@@ -8,11 +8,6 @@ from pathlib import Path
 
 ENDPOINT = "https://YOUR-WORKER.example/ingest"
 SENTINEL = "ASK_EACH_RUN"
-ISO_DATE = {
-    "Type": "WFDateFormatVariableAggrandizement",
-    "WFDateFormatStyle": "ISO 8601",
-    "WFISO8601IncludeTime": True,
-}
 
 
 def identifier(name):
@@ -51,11 +46,9 @@ def dictionary(**entries):
     ]})
 
 
-def property_ref(name, is_date=False):
+def property_ref(name):
     aggrandizements = [{"Type": "WFPropertyVariableAggrandizement",
                         "PropertyName": name, "PropertyUserInfo": 0}]
-    if is_date:
-        aggrandizements.append(ISO_DATE)
     return {"Type": "Variable", "VariableName": "Repeat Item", "Aggrandizements": aggrandizements}
 
 
@@ -92,6 +85,11 @@ def build(with_sleep=False):
         add("exit")
         branch(group, 2)
 
+    def format_date(name, property_name, pattern):
+        add("format.date", name, WFDate=text(property_ref(property_name)),
+            WFDateFormatStyle="Custom", WFDateFormat="Custom", WFDateFormatString=pattern)
+        return output(name, "Formatted Date")
+
     add("gettext", "endpoint", WFTextActionText=text(ENDPOINT))
     add("gettext", "sentinel", WFTextActionText=text(SENTINEL))
     stop_unless_valid("sentinel-guard", output("sentinel", "Text"), 5,
@@ -121,7 +119,8 @@ def build(with_sleep=False):
         group = identifier(f"{metric}-repeat")
         add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
             WFInput=attachment(output(metric, "Health Samples")))
-        start = property_ref("Start Date", True)
+        pattern = "yyyy-MM-dd" if unit else "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        start = format_date(f"{metric}-start", "Start Date", pattern)
         value = property_ref("Value")
         if metric == "distance_km":
             add("round", "rounded-distance", WFInput=attachment(value),
@@ -129,7 +128,8 @@ def build(with_sleep=False):
             value = output("rounded-distance", "Rounded Number")
         parts = [f"{metric}|", start, "|", value]
         if metric == "sleep":
-            parts = ["sleep|", start, "|", property_ref("End Date", True), "|",
+            end = format_date("sleep-end", "End Date", pattern)
+            parts = ["sleep|", start, "|", end, "|",
                      value, "|", property_ref("Duration")]
         add("gettext", f"{metric}-line", WFTextActionText=text(*parts))
         add("appendvariable", WFVariableName="Lines", WFInput=attachment(output(f"{metric}-line", "Text")))
@@ -138,20 +138,24 @@ def build(with_sleep=False):
     add("text.combine", "lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
         WFTextSeparator="New Lines")
     add("downloadurl", "response", WFURL=text(output("endpoint", "Text")), WFHTTPMethod="POST",
-        WFHTTPBodyType="JSON", WFHTTPHeaders=dictionary(Authorization=text("Bearer ", output("token", "Provided Input"))),
+        WFHTTPBodyType="JSON", WFHTTPHeaders=dictionary(
+            Authorization=text("Bearer ", output("token", "Provided Input")),
+            **{"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")},
+        ),
         WFJSONValues=dictionary(lines=text(output("lines", "Combined Text"))))
-    add("getvalueforkey", "ok", WFInput=attachment(output("response", "Contents of URL")),
-        WFDictionaryKey=text("ok"), WFGetDictionaryValueType="Value")
-    ok_number = output("ok", "Dictionary Value")
-    ok_number["Aggrandizements"] = [{"Type": "WFCoercionVariableAggrandizement",
+    add("getvalueforkey", "written", WFInput=attachment(output("response", "Contents of URL")),
+        WFDictionaryKey=text("written"), WFGetDictionaryValueType="Value")
+    written = output("written", "Dictionary Value")
+    written["Aggrandizements"] = [{"Type": "WFCoercionVariableAggrandizement",
                                    "CoercionItemClass": "WFNumberContentItem"}]
-    branch("result", 0, WFInput={"Type": "Variable", "Variable": attachment(ok_number)},
-           WFCondition=4, WFNumberValue="1")
+    branch("result", 0, WFInput={"Type": "Variable", "Variable": attachment(written)},
+           WFCondition=2, WFNumberValue="0")
     add("nothing")
-    add("notification", WFNotificationActionBody="Sync complete.")
+    add("notification", WFNotificationActionBody="Health days accepted.")
     branch("result", 1)
     add("nothing")
-    add("alert", WFAlertActionTitle="Sync failed", WFAlertActionMessage="Check the endpoint and try again.",
+    add("alert", WFAlertActionTitle="No health days accepted",
+        WFAlertActionMessage="Check Health access, recent samples, and your Worker endpoint.",
         WFAlertActionCancelButtonShown=False)
     branch("result", 2)
     add("nothing")

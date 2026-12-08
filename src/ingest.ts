@@ -37,6 +37,17 @@ function sourceDay(value: unknown) {
   return value.slice(0, 10);
 }
 
+const englishMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function lineDay(value: string) {
+  const date = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(value)
+    ?? /^(\d{4})年(\d{1,2})月(\d{1,2})日[ \u00a0\u202f]?(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.exec(value);
+  const english = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}), (\d{4}) at (?:[1-9]|1[0-2]):[0-5]\d[ \u00a0\u202f](?:AM|PM)$/.exec(value);
+  const normalized = date ? [date[1], date[2], date[3]]
+    : english ? [english[3], String(englishMonths.indexOf(english[1]) + 1), english[2]] : undefined;
+  return sourceDay(normalized ? normalized.map(part => part.padStart(2, "0")).join("-") : value);
+}
+
 const hour = 3600000;
 const sleepTags = new Set(["asleep", "asleep unspecified", "unspecified", "core", "deep", "rem"]);
 const hae = {
@@ -114,7 +125,7 @@ export function parseIngest(input: unknown): { days: Day[]; warnings: string[] }
       if (field === "since") continue;
       if (field === "sleep" && value.length === 3) segment(date, value[0], value[1]);
       else if (fields.includes(field as Field) && value.length && (field === "notes" || value.length === 1)) {
-        set(sourceDay(date), field as Field, value.join("|"), true);
+        set(lineDay(date), field as Field, value.join("|"), true);
       } else return invalid();
     }
   } else if ("data" in root) {

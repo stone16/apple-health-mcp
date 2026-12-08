@@ -67,7 +67,10 @@ import value as `ASK_EACH_RUN`. Run manually with the iPhone unlocked, allow
 the requested Health and network permissions and enter the token at the run-time
 prompt. The prompt displays its entry on screen. The base version requests
 Steps and Walking + Running Distance. The optional version also requests Sleep.
-Active Energy can be sent through REST.
+Active Energy can be sent through REST. A successful Shortcut notification
+requires at least one day accepted by the Worker. If no dates are accepted,
+check Health access and recent samples. Shortcuts may show its own error when
+the network action fails.
 
 Before relying on a generated Shortcut, verify import prompts, URL rejection,
 token cancellation and the wrong-token path on your iPhone. Compare Find Health
@@ -95,13 +98,19 @@ Only `GET /health` is anonymous and returns `{"ok":true}`. Use
   `get_daily_metrics(date)`, `get_trends(days?)` and
   `log_weight(weight_kg, date?, note?)`.
 
-Dates are source-local calendar dates. Fields are `steps`, `distance_km`,
+Dates are source-local calendar dates. For daily line fields, prefer
+`YYYY-MM-DD` or an ISO timestamp with an offset. The line parser also accepts
+year-first slash dates (`2026/12/8`), Chinese year/month/day with 24-hour time
+(`2026年12月8日 10:37`), and English abbreviated month with 12-hour time
+(`Dec 8, 2026 at 10:37 AM`). Sleep intervals still require offset timestamps.
+Fields are `steps`, `distance_km`,
 `active_kcal`, `sleep_hours`, `sleep_raw`, `weight_kg` and `notes`.
 Empty values preserve existing fields. Zero overwrites the field where valid.
 Each write batch is atomic. Keep batches to 40 dates and 256 KiB. Replaying
 identical values preserves the row. Later arrivals can replace earlier totals for
 the same day. Success returns `{ok,written,warnings}`, including `written:0`
-for empty input.
+for empty input. `written` counts accepted dates and includes identical
+replays.
 
 For [Health Auto Export REST](https://help.healthyapps.dev/en/health-auto-export/automations/rest-api/),
 select JSON v2 with **Summarize Data** and **Day** for cumulative metrics. Set

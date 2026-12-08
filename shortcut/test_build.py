@@ -67,7 +67,12 @@ class ShortcutTests(unittest.TestCase):
                 self.assertEqual(len(references(workflow)), 1)
                 self.assertEqual(references(workflow), references(expected_branch))
             headers = post["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
-            self.assertEqual(len(headers), 1)
+            self.assertEqual([(header["WFKey"]["Value"]["string"], header["WFValue"]["Value"]["string"])
+                              for header in headers], [
+                                 ("Authorization", "Bearer \ufffc"),
+                                 ("Content-Type", "application/json"),
+                                 ("User-Agent", "apple-health-mcp-shortcut/1.0"),
+                             ])
             self.assertEqual(headers[0]["WFKey"]["Value"]["string"], "Authorization")
             self.assertEqual(headers[0]["WFValue"]["Value"]["string"], "Bearer \ufffc")
             url_refs = [item["OutputUUID"] for item in walk(post["WFURL"])
@@ -77,7 +82,51 @@ class ShortcutTests(unittest.TestCase):
                 if name in ("alert", "notification"):
                     self.assertNotIn("OutputUUID", repr(action))
 
-    def test_response_boolean_drives_the_result_branches(self):
+    def test_request_body_and_row_graph(self):
+        for sleep in (False, True):
+            with self.subTest(sleep=sleep):
+                actions = plistlib.loads(plistlib.dumps(build(sleep)))["WFWorkflowActions"]
+                entries = [(a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."),
+                            a["WFWorkflowActionParameters"]) for a in actions]
+                for metric in ("steps", "distance_km", "sleep") if sleep else ("steps", "distance_km"):
+                    group = [(i, p) for i, (name, p) in enumerate(entries)
+                             if name == "repeat.each" and p["GroupingIdentifier"] == identifier(f"{metric}-repeat")]
+                    (start, repeat), (end, stop) = group
+                    self.assertEqual((repeat["WFControlFlowMode"], stop["WFControlFlowMode"]), (0, 2))
+                    self.assertEqual(repeat["WFInput"]["Value"]["OutputUUID"], identifier(metric))
+                    interior = dict(entries[start + 1:end])
+                    line = interior["gettext"]["WFTextActionText"]["Value"]
+                    self.assertTrue(line["string"].startswith(f"{metric}|"))
+                    date_formats = [p for name, p in entries[start + 1:end] if name == "format.date"]
+                    self.assertEqual(len(date_formats), 2 if metric == "sleep" else 1)
+                    for date_format, property_name in zip(date_formats, ("Start Date", "End Date")):
+                        fmt = "yyyy-MM-dd'T'HH:mm:ssXXXXX" if metric == "sleep" else "yyyy-MM-dd"
+                        self.assertEqual(date_format["WFDateFormatString"], fmt)
+                        self.assertEqual(date_format["WFDateFormatStyle"], "Custom")
+                        source, = date_format["WFDate"]["Value"]["attachmentsByRange"].values()
+                        self.assertEqual(source["VariableName"], "Repeat Item")
+                        self.assertEqual(source["Aggrandizements"][0]["PropertyName"], property_name)
+                        self.assertIn(date_format["UUID"], [ref.get("OutputUUID")
+                                                            for ref in line["attachmentsByRange"].values()])
+                    self.assertEqual(interior["appendvariable"]["WFVariableName"], "Lines")
+                    self.assertEqual(interior["appendvariable"]["WFInput"]["Value"]["OutputUUID"],
+                                     identifier(f"{metric}-line"))
+                combine = dict(entries)["text.combine"]
+                self.assertEqual(combine["text"]["Value"]["VariableName"], "Lines")
+                self.assertEqual(combine["WFTextSeparator"], "New Lines")
+                post = dict(entries)["downloadurl"]
+                self.assertNotIn("WFRequestVariable", post)
+                field, = post["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+                self.assertEqual(field["WFItemType"], 0)
+                self.assertEqual(field["WFKey"]["Value"]["string"], "lines")
+                self.assertEqual(field["WFValue"]["Value"], {
+                    "string": "\ufffc", "attachmentsByRange": {
+                        "{0, 1}": {"Type": "ActionOutput", "OutputUUID": combine["UUID"],
+                                    "OutputName": "Combined Text"},
+                    },
+                })
+
+    def test_only_positive_written_count_shows_success(self):
         for sleep in (False, True):
             with self.subTest(sleep=sleep):
                 actions = plistlib.loads(plistlib.dumps(build(sleep)))["WFWorkflowActions"]
@@ -90,18 +139,18 @@ class ShortcutTests(unittest.TestCase):
                     action["WFWorkflowActionParameters"] for action in result
                 )
                 self.assertEqual(lookup["WFInput"]["Value"]["OutputUUID"], post["UUID"])
-                self.assertEqual(lookup["WFDictionaryKey"]["Value"]["string"], "ok")
+                self.assertEqual(lookup["WFDictionaryKey"]["Value"]["string"], "written")
                 test_value = condition["WFInput"]["Variable"]["Value"]
                 self.assertEqual(test_value["OutputUUID"], lookup["UUID"])
                 self.assertEqual(test_value["Aggrandizements"], [{"Type": "WFCoercionVariableAggrandizement",
                                                                  "CoercionItemClass": "WFNumberContentItem"}])
-                self.assertEqual(condition["WFCondition"], 4)
-                self.assertEqual(condition["WFNumberValue"], "1")
+                self.assertEqual(condition["WFCondition"], 2)
+                self.assertEqual(condition["WFNumberValue"], "0")
                 for mode, branch in enumerate((condition, otherwise, end)):
                     self.assertEqual(branch["GroupingIdentifier"], identifier("result"))
                     self.assertEqual(branch["WFControlFlowMode"], mode)
-                self.assertEqual(success["WFNotificationActionBody"], "Sync complete.")
-                self.assertEqual(failure["WFAlertActionTitle"], "Sync failed")
+                self.assertEqual(success["WFNotificationActionBody"], "Health days accepted.")
+                self.assertEqual(failure["WFAlertActionTitle"], "No health days accepted")
 
 
 if __name__ == "__main__":

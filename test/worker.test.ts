@@ -69,6 +69,32 @@ it("applies atomic sparse writes, preserves zeros, and keeps replays unchanged",
   expect(await (await ingest({ lines: " \n" })).json()).toEqual({ ok: true, written: 0, warnings: [] });
 });
 
+it("distinguishes a zero-row Shortcut upload from accepted source-local days", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-09T00:00:00Z"));
+  const latest = async () => (await req("/api/latest.json?days=90", { headers: auth })).json();
+  const upload = (date: string) => ingest({ lines: `steps|${date}|1\ndistance_km|${date}|0.25` });
+  expect(await (await ingest({ lines: " " })).json()).toEqual({ ok: true, written: 0, warnings: [] });
+  expect(await latest()).toEqual({ days: 90, rows: [] });
+  for (const date of ["2026-02-30", "2026/2/30", "2026年12月8日 25:00", "12/8/2026",
+    "Dec 8, 2026 at 0:37 AM", "2026-12-08T00:37:00"]) {
+    const response = await upload(date);
+    expect(response.status, date).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: "invalid_payload" });
+  }
+  expect(await latest()).toEqual({ days: 90, rows: [] });
+  const formats = ["2026-12-08T00:37:00+08:00", "2026-12-08", "2026/12/8",
+    "2026年12月8日 10:37", "Dec 8, 2026 at 10:37\u202fAM"];
+  for (const date of formats) {
+    const response = await upload(date);
+    expect(response.status, date).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  }
+  const { rows } = await latest();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ date: "2026-12-08", steps: 1, distance_km: 0.25 });
+});
+
 it("reads the same Singapore calendar window in JSON and Markdown", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2025-02-09T17:00:00Z"));
