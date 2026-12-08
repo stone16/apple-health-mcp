@@ -105,6 +105,20 @@ class ShortcutTests(unittest.TestCase):
             self.assertEqual(actions[branch_end][1]["WFControlFlowMode"], 2)
             self.assertEqual(actions[branch_end - 1][1]["WFVariableName"], "Report")
 
+        current_date, = [p for n, p in actions if n == "date"]
+        self.assertEqual(current_date, {
+            "UUID": identifier("watch-now"), "WFDateActionMode": "Current Date",
+        })
+        self.assertNotIn("currentdate", ids)
+        watch_date, = [p for n, p in actions if p.get("UUID") == identifier("watch-date")]
+        self.assertEqual(list(watch_date["WFDate"]["Value"]["attachmentsByRange"].values()), [{
+            "Type": "ActionOutput", "OutputUUID": identifier("watch-now"), "OutputName": "Date",
+        }])
+        self.assertEqual({p["UUID"]: p["WFRoundTo"] for n, p in actions if n == "round"}, {
+            identifier("distance_km-quantity"): "Hundredths",
+            identifier("active_kcal-quantity"): "Ones Place",
+            identifier("exercise_min-quantity"): "Ones Place",
+        })
         dates = [params["WFDateFormat"] for name, params in actions if name == "format.date"]
         self.assertEqual(dates.count("yyyy-MM-dd"), 5)
         self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 5)

@@ -166,7 +166,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
                 value = output(f"{metric}-quantity", "Formatted Number")
             elif metric in ("distance_km", "active_kcal", "exercise_min"):
                 add("round", f"{metric}-quantity", WFInput=attachment(value),
-                    WFRoundTo="Hundredths" if metric == "distance_km" else "Ones", WFRoundMode="Normal")
+                    WFRoundTo="Hundredths" if metric == "distance_km" else "Ones Place", WFRoundMode="Normal")
                 value = output(f"{metric}-quantity", "Rounded Number")
             parts = [f"{metric}|", start, "|", value]
             if metric == "sleep":
@@ -213,8 +213,8 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
         add("gettext", "token", WFTextActionText=text(FIXTURE_TOKEN))
 
     if watch:
-        add("currentdate", "watch-now")
-        date = format_date("watch-date", output("watch-now", "Current Date"), "yyyy-MM-dd")
+        add("date", "watch-now", WFDateActionMode="Current Date")
+        date = format_date("watch-date", output("watch-now", "Date"), "yyyy-MM-dd")
         add("gettext", "watch-window", WFTextActionText=text("watch_window|", date))
         add("gettext", "report-heading", WFTextActionText=text("各段樣本條數與寫入天數"))
         add("setvariable", WFVariableName="Report", WFInput=attachment(output("report-heading", "Text")))
