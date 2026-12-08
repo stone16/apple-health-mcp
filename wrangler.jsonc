@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "apple-health-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {"enabled": false},
+  "vars": {"TIMEZONE": "UTC", "ALLOWED_ORIGINS": ""},
+  "d1_databases": [{"binding": "DB", "database_name": "apple-health-mcp"}]
+}
