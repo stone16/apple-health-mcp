@@ -10,18 +10,18 @@ From the checkout with npm dependencies already installed:
    named fixtures from the printed workspace.
 3. In separate terminals run `bash shortcut/native_e2e.sh serve WORKSPACE` and
    `bash shortcut/native_e2e.sh verify WORKSPACE`. If Shortcuts asks to connect,
-   confirm the fixture name and the `127.0.0.1` destination. Dismiss the result
-   popup if your macOS version waits for it. The script compares terminal output
-   from the same rendered Text that feeds Show Result, exact local D1 contents,
+   confirm the fixture name and the `127.0.0.1` destination. The script compares
+   the fixture's diagnostic Text output, exact local D1 contents,
    and replay timestamps. Cleanup targets only the two fixture dates and checks
    that the isolated database is empty.
 4. Stop the local Worker and delete only the two named fixtures you imported.
    The workspace contains synthetic results for inspection.
 
 Keep port 18782 free. The populated fixture passes two dates to the steps loop
-and one to the distance loop. Empty lists exercise the production zero-count
+and one to the distance loop. Empty lists exercise the production zero-row
 path. Both fixtures share the production repeat, formatting, append, combine,
-authorization template, JSON POST, response lookup, and Show Result. They
-substitute HealthKit results and property access, the token producer, and the
-URL guard. HealthKit, iOS import/setup, the iOS Ask action and production HTTPS
-remain device acceptance checks. `npm test` does not require macOS.
+token format guard, authorization template and JSON POST. They use synthetic
+Health results, a synthetic token and a loopback URL guard. The fixture adds
+counts and a response lookup solely to verify the terminal output.
+HealthKit, iOS import and setup, and production HTTPS remain device acceptance
+checks. `npm test` does not require macOS.

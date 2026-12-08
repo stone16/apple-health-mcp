@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { watchFields, type Env } from "../src/db";
 import { parseIngest } from "../src/ingest";
+import shortcutTokens from "./shortcut-token-cases.json";
 
 const bindings = {
   DB: env.DB as D1Database,
@@ -68,6 +69,35 @@ it("applies atomic sparse writes, preserves zeros, and keeps replays unchanged",
   expect(await (await ingest({ date: sample })).json()).toEqual({ ok: true, written: 0, warnings: [] });
   expect(await (await req("/ingest", { method: "POST", headers: auth })).json()).toEqual({ ok: true, written: 0, warnings: [] });
   expect(await (await ingest({ lines: " \n" })).json()).toEqual({ ok: true, written: 0, warnings: [] });
+});
+
+it("agrees with the Shortcut token format and rejects a valid-shaped wrong token before writing", async () => {
+  const post = (candidate: string, API_TOKEN: string) => req("/ingest", {
+    method: "POST",
+    headers: { authorization: `Bearer ${candidate}`, "content-type": "application/json" },
+    body: JSON.stringify({ date: sample, steps: 27 }),
+  }, { API_TOKEN });
+  for (const invalid of shortcutTokens.invalid) {
+    // Check the binding directly. The Headers constructor can trim whitespace or reject newlines.
+    const response = await post(bindings.API_TOKEN, invalid);
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ ok: false, error: "token_unconfigured" });
+  }
+  const rowCount = () => bindings.DB.prepare("SELECT COUNT(*) AS count FROM daily_metrics").first<number>("count");
+  expect(await rowCount()).toBe(0);
+  const [configured, wrong] = shortcutTokens.valid;
+  const denied = await post(wrong, configured);
+  expect(denied.status).toBe(401);
+  expect(await denied.json()).toEqual({ ok: false, error: "unauthorized" });
+  expect(await rowCount()).toBe(0);
+  for (const valid of shortcutTokens.valid) {
+    const accepted = await post(valid, valid);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  }
+  expect(await rowCount()).toBe(1);
+  await bindings.DB.prepare("DELETE FROM daily_metrics WHERE date = ?").bind(sample).run();
+  expect(await rowCount()).toBe(0);
 });
 
 it("distinguishes a zero-row Shortcut upload from accepted source-local days", async () => {

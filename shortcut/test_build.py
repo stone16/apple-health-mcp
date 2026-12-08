@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import plistlib
 import re
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from build_shortcut import ENDPOINT, SENTINEL, build, identifier
+from build_shortcut import ENDPOINT, FIXTURE_TOKEN, build, identifier
 
 
 def walk(value):
@@ -20,17 +21,25 @@ def walk(value):
             yield from walk(item)
 
 
+def references(tree, name):
+    return [item for item in walk(tree)
+            if isinstance(item, dict) and item.get("OutputUUID") == identifier(name)]
+
+
 class ShortcutTests(unittest.TestCase):
-    def test_legacy_plists_match_frozen_bytes(self):
+    def test_base_and_sleep_plists_match_frozen_bytes(self):
         for sleep, digest in [
-            (False, "a05514f4a7db6475f3f267cf5fc948b1825701488bea3da2a81438b84391c8ba"),
-            (True, "d1cec8cd85935a83bfd2ce6730b82fb7e6a4ce248d04361fc2d9a2ad0d8f874a"),
+            (False, "fc545119510250832f8db6793c80c069a36b4a94e5fb71a0a7be746ed478da91"),
+            (True, "9a0aa8bf8b4819b4f56f6decab215a0e5e00ebb7c6a1879e66e49763ca24fb02"),
         ]:
             self.assertEqual(hashlib.sha256(plistlib.dumps(build(sleep))).hexdigest(), digest)
 
-    def test_watch_cli_and_control_flow(self):
+    def test_release_cli_and_watch_control_flow(self):
         script = Path(__file__).with_name("build_shortcut.py").resolve()
         with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, script, "--with-sleep"], cwd=tmp, check=True)
+            self.assertEqual((Path(tmp) / "Apple-Health-Sync-Sleep.shortcut").read_bytes(),
+                             plistlib.dumps(build(True)))
             subprocess.run([sys.executable, script, "--watch"], cwd=tmp, check=True)
             candidate = (Path(tmp) / "Apple-Health-Sync-Watch.shortcut").read_bytes()
             self.assertEqual(candidate, plistlib.dumps(build(watch=True)))
@@ -41,24 +50,7 @@ class ShortcutTests(unittest.TestCase):
         self.assertEqual(workflow["WFWorkflowImportQuestions"], build()["WFWorkflowImportQuestions"])
         actions = [(a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."),
                     a["WFWorkflowActionParameters"]) for a in workflow["WFWorkflowActions"]]
-        self.assertEqual(actions[:11], [
-            (a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."), a["WFWorkflowActionParameters"])
-            for a in build()["WFWorkflowActions"][:11]
-        ])
         ids = [name for name, _ in actions]
-        self.assertEqual(ids.count("ask"), 1)
-        ask = ids.index("ask")
-        self.assertNotIn("WFAskActionDefaultAnswer", actions[ask][1])
-        menu = [(i, params) for i, (name, params) in enumerate(actions) if name == "choosefrommenu"]
-        self.assertEqual([p["WFControlFlowMode"] for _, p in menu], [0, 1, 1, 1, 1, 1, 1, 2])
-        self.assertEqual(len({p["GroupingIdentifier"] for _, p in menu}), 1)
-        self.assertEqual(menu[0][1]["WFMenuItems"], [p["WFMenuItemTitle"] for _, p in menu[1:-1]])
-        self.assertEqual(menu[-1][1]["UUID"], identifier("watch-mode"))
-        self.assertLess(menu[-1][0], ask)
-        self.assertLess(ask, ids.index("filter.health.quantity"))
-        keys = ["all", "activity", "rhr", "hrv", "stand", "sleep"]
-        for (index, _), key in zip(menu[1:-1], keys, strict=True):
-            self.assertEqual(actions[index + 1][1]["WFTextActionText"]["Value"]["string"], key)
 
         expected = [
             [("Steps", "count", "Day"), ("Walking + Running Distance", "km", "Day")],
@@ -68,9 +60,7 @@ class ShortcutTests(unittest.TestCase):
         ]
         pending = []
         posts = []
-        token = identifier("token")
         for index, (name, params) in enumerate(actions):
-            references = sum(isinstance(item, dict) and item.get("OutputUUID") == token for item in walk(params))
             if name == "filter.health.quantity":
                 filters = params["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
                 label = filters[0]["Values"]["Enumeration"]["Value"]
@@ -80,30 +70,33 @@ class ShortcutTests(unittest.TestCase):
                 self.assertIs(params.get("WFHKSampleFilteringFillMissing"), False if group else None)
                 pending.append((label, unit, group))
             if name == "downloadurl":
-                self.assertEqual(references, 1)
-                headers = params["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
-                header_by_name = {entry["WFKey"]["Value"]["string"]: entry["WFValue"] for entry in headers}
-                self.assertIn(token, plistlib.dumps(header_by_name["Authorization"]).decode())
-                self.assertEqual(header_by_name["User-Agent"]["Value"]["string"], "apple-health-mcp-shortcut/1.0")
                 self.assertEqual(pending, expected[len(posts)])
                 pending.clear()
                 posts.append(index)
-            else:
-                self.assertEqual(references, 0)
+        self.assertEqual(pending, [])
         self.assertEqual(len(posts), 6)
-        for key, previous, post in zip(keys[1:], posts[:-1], posts[1:], strict=True):
-            matcher, = [i for i in range(previous + 1, post)
-                        if actions[i][1].get("UUID") == identifier(f"{key}-selected")]
-            pattern = actions[matcher][1]["WFMatchTextPattern"].removesuffix(r"\z")
-            self.assertEqual([choice for choice in keys if re.fullmatch(pattern, choice)], ["all", key])
-            branch_start = actions[matcher + 1][1]
-            self.assertEqual(branch_start["WFCondition"], 101)
-            self.assertEqual(ids[matcher + 3], "conditional")
-            self.assertEqual(actions[matcher + 3][1]["WFControlFlowMode"], 1)
-            branch_end = next(i for i in range(post + 1, len(actions))
-                              if actions[i][1].get("GroupingIdentifier") == branch_start["GroupingIdentifier"])
-            self.assertEqual(actions[branch_end][1]["WFControlFlowMode"], 2)
-            self.assertEqual(actions[branch_end - 1][1]["WFVariableName"], "Report")
+        for key, post in zip(("base", "activity", "rhr", "hrv", "stand", "sleep"), posts, strict=True):
+            params = actions[post][1]
+            self.assertEqual(params["UUID"], identifier(f"{key}-response"))
+            self.assertEqual(actions[post - 1][0], "text.combine")
+            self.assertEqual(actions[post - 1][1]["UUID"], identifier(f"{key}-lines"))
+            body, = params["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+            self.assertEqual(body["WFKey"]["Value"]["string"], "lines")
+            self.assertEqual(len(references(body["WFValue"], f"{key}-lines")), 1)
+            field, as_text, guard, stop, end = actions[post + 1:post + 6]
+            self.assertEqual([name for name, _ in (field, as_text, guard, stop, end)],
+                             ["getvalueforkey", "gettext", "conditional", "exit", "conditional"])
+            self.assertEqual(field[1]["WFDictionaryKey"]["Value"]["string"], "ok")
+            self.assertEqual(len(references(field[1], f"{key}-response")), 1)
+            self.assertEqual(field[1]["UUID"], identifier(f"{key}-ok"))
+            self.assertEqual(len(references(as_text[1], f"{key}-ok")), 1)
+            self.assertEqual(as_text[1]["UUID"], identifier(f"{key}-ok-text"))
+            self.assertEqual(len(references(guard[1], f"{key}-ok-text")), 1)
+            self.assertEqual(guard[1]["WFCondition"], 5)
+            self.assertEqual(guard[1]["WFConditionalActionString"]["Value"]["string"], "1")
+            self.assertEqual((guard[1]["WFControlFlowMode"], end[1]["WFControlFlowMode"]), (0, 2))
+            self.assertEqual(guard[1]["GroupingIdentifier"], end[1]["GroupingIdentifier"])
+        self.assertEqual(ids.count("conditional"), 16)
 
         current_date, = [p for n, p in actions if n == "date"]
         self.assertEqual(current_date, {
@@ -123,13 +116,6 @@ class ShortcutTests(unittest.TestCase):
         self.assertEqual(dates.count("yyyy-MM-dd"), 5)
         self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 5)
         self.assertEqual([p["WFNumberFormatDecimalPlaces"] for n, p in actions if n == "format.number"], [6, 6])
-        self.assertEqual(ids.count("count"), 8)
-        for key in ["base", *keys[1:]]:
-            report, = [p["WFTextActionText"] for n, p in actions if p.get("UUID") == identifier(f"{key}-report-line")]
-            refs = [v["OutputUUID"] for v in walk(report) if isinstance(v, dict) and v.get("Type") == "ActionOutput"]
-            self.assertIn(identifier(f"{key}-written"), refs)
-            self.assertNotIn(identifier(f"{key}-response"), refs)
-        self.assertEqual(ids[-2:], ["text.combine", "showresult"])
         self.assertNotIn(b"VO2 Max", candidate)
 
     def test_determinism_and_health_fields(self):
@@ -157,65 +143,102 @@ class ShortcutTests(unittest.TestCase):
                 self.assertNotIn(b"Active Calories", plistlib.dumps(workflow))
 
     def test_import_guards_and_credential_reference_graph(self):
-        for sleep in (False, True):
-            workflow = plistlib.loads(plistlib.dumps(build(sleep)))
+        token_cases = json.loads((Path(__file__).resolve().parents[1] / "test" /
+                                  "shortcut-token-cases.json").read_text())
+        candidates = (("base", build()), ("sleep", build(True)), ("watch", build(watch=True)))
+        for variant, workflow in candidates:
+            with self.subTest(variant=variant):
+                actions = workflow["WFWorkflowActions"]
+                questions = workflow["WFWorkflowImportQuestions"]
+                ids = [a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.") for a in actions]
+                self.assertEqual(ids[:12], ["gettext", "gettext",
+                                           "text.match", "conditional", "alert", "exit", "conditional",
+                                           "text.match", "conditional", "alert", "exit", "conditional"])
+                self.assertEqual(len(questions), 2)
+                for question, name, default in zip(questions, ("endpoint", "token"),
+                                                   (ENDPOINT, "Paste your API token"), strict=True):
+                    self.assertEqual(question["Category"], "Parameter")
+                    self.assertEqual(question["ParameterKey"], "WFTextActionText")
+                    self.assertEqual(question["DefaultValue"], default)
+                    index = question["ActionIndex"]
+                    self.assertEqual(ids[index], "gettext")
+                    params = actions[index]["WFWorkflowActionParameters"]
+                    self.assertEqual(params["UUID"], identifier(name))
+                    self.assertEqual(params["WFTextActionText"]["Value"],
+                                     {"string": default, "attachmentsByRange": {}})
+                self.assertNotIn("ASK_EACH_RUN", list(walk(workflow)))
+
+                url_ok = ["https://worker.example.net:8443/ingest", "https://worker.example.net/ingest"]
+                url_bad = ["", ENDPOINT, "https://your-worker.example:443/ingest",
+                           "http://worker.example.net/ingest", "https://worker.example.net/ingest?x=1",
+                           "https://worker.example.net/ingest#fragment", "https://worker.example.net/ingest\n",
+                           "https://user@worker.example.net/ingest", "https://worker.example.net/ingest/extra"]
+                for index, name, label, valid, invalid in (
+                    (2, "endpoint", "url", url_ok, url_bad),
+                    (7, "token", "token", token_cases["valid"], token_cases["invalid"]),
+                ):
+                    matcher, guard, alert, _, end = [
+                        a["WFWorkflowActionParameters"] for a in actions[index:index + 5]
+                    ]
+                    self.assertEqual(matcher["UUID"], identifier(f"checked-{label}"))
+                    self.assertEqual(len(references(matcher["text"], name)), 1)
+                    self.assertTrue(matcher["WFMatchTextCaseSensitive"])
+                    pattern = matcher["WFMatchTextPattern"]
+                    self.assertTrue(pattern.startswith(r"\A") and pattern.endswith(r"\z"))
+                    regex = re.compile(pattern.removesuffix(r"\z"))
+                    self.assertTrue(all(regex.fullmatch(value) for value in valid))
+                    self.assertFalse(any(regex.fullmatch(value) for value in invalid))
+                    self.assertEqual(guard["WFCondition"], 101)
+                    self.assertEqual((guard["WFControlFlowMode"], end["WFControlFlowMode"]), (0, 2))
+                    self.assertEqual(guard["GroupingIdentifier"], end["GroupingIdentifier"])
+                    self.assertEqual(references(workflow, f"checked-{label}"),
+                                     [guard["WFInput"]["Variable"]["Value"]])
+                    self.assertEqual(alert["WFAlertActionTitle"], "Sync setup")
+                    self.assertIsInstance(alert["WFAlertActionMessage"], str)
+                    self.assertNotIn("OutputUUID", repr(alert))
+                    self.assertFalse(alert["WFAlertActionCancelButtonShown"])
+                self.assertGreaterEqual(ids.index("filter.health.quantity"), 12)
+                self.assertGreater(ids.index("downloadurl"), ids.index("filter.health.quantity"))
+                self.assertEqual(ids.count("alert"), 2)
+
+                permitted = references(actions[7], "token")
+                posts = [a["WFWorkflowActionParameters"] for a, name in zip(actions, ids, strict=True)
+                         if name == "downloadurl"]
+                self.assertEqual(len(posts), 6 if variant == "watch" else 1)
+                for post in posts:
+                    self.assertEqual(post["WFHTTPMethod"], "POST")
+                    self.assertEqual(post["WFHTTPBodyType"], "JSON")
+                    headers = post["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
+                    by_name = {header["WFKey"]["Value"]["string"]: header["WFValue"]["Value"]
+                               for header in headers}
+                    self.assertEqual(len(headers), 3)
+                    self.assertEqual(by_name, {
+                        "Authorization": {"string": "Bearer \ufffc", "attachmentsByRange": {
+                            "{7, 1}": {"Type": "ActionOutput", "OutputUUID": identifier("token"),
+                                       "OutputName": "Text"},
+                        }},
+                        "Content-Type": {"string": "application/json", "attachmentsByRange": {}},
+                        "User-Agent": {"string": "apple-health-mcp-shortcut/1.0", "attachmentsByRange": {}},
+                    })
+                    permitted.extend(references(by_name["Authorization"], "token"))
+                    self.assertEqual(len(references(post["WFURL"], "endpoint")), 1)
+                    self.assertFalse(references(post["WFJSONValues"], "token"))
+                self.assertEqual(references(workflow, "token"), permitted)
+
+    def test_production_success_is_silent_and_has_no_diagnostics(self):
+        for workflow in (build(), build(True), build(watch=True)):
             actions = workflow["WFWorkflowActions"]
-            questions = workflow["WFWorkflowImportQuestions"]
-            self.assertEqual([(q["ActionIndex"], q["ParameterKey"], q["DefaultValue"]) for q in questions],
-                             [(0, "WFTextActionText", ENDPOINT), (1, "WFTextActionText", SENTINEL)])
-            self.assertIn("Never paste", questions[1]["Text"])
-            self.assertEqual(sum(value == SENTINEL for value in walk(workflow)), 3)
-            ids = [action["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.") for action in actions]
-            self.assertEqual(ids[:10], ["gettext", "gettext", "conditional", "alert", "exit", "conditional",
-                                       "text.match", "conditional", "alert", "exit"])
-            matcher = actions[6]["WFWorkflowActionParameters"]
-            self.assertEqual(matcher["text"], {
-                "WFSerializationType": "WFTextTokenString",
-                "Value": {"string": "\ufffc", "attachmentsByRange": {
-                    "{0, 1}": {"Type": "ActionOutput", "OutputUUID": identifier("endpoint"),
-                               "OutputName": "Text"},
-                }},
-            })
-            pattern = matcher["WFMatchTextPattern"].removesuffix(r"\z")
-            self.assertIsNone(re.fullmatch(pattern, ENDPOINT))
-            self.assertIsNone(re.fullmatch(pattern, "https://your-worker.example:443/ingest"))
-            self.assertIsNone(re.fullmatch(pattern, "http://127.0.0.1:18782/ingest"))
-            self.assertIsNotNone(re.fullmatch(pattern, "https://worker.example.net:8443/ingest"))
-            self.assertTrue(matcher["WFMatchTextCaseSensitive"])
-            guard = actions[7]["WFWorkflowActionParameters"]
-            self.assertEqual(guard["WFCondition"], 101)
-            self.assertEqual(guard["WFInput"]["Variable"]["Value"]["OutputUUID"], matcher["UUID"])
-            self.assertLess(ids.index("exit", 7), ids.index("ask"))
-            self.assertEqual(ids.count("ask"), 1)
-            self.assertLess(ids.index("ask"), ids.index("filter.health.quantity"))
+            ids = {a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.") for a in actions}
+            self.assertFalse(ids & {"ask", "choosefrommenu", "showresult", "notification", "count",
+                                    "output", "exitwithresult"})
             self.assertFalse(any(any(word in name for word in ("file", "clipboard", "note")) for name in ids))
-            ask = actions[ids.index("ask")]["WFWorkflowActionParameters"]
-            self.assertEqual(ask["WFInputType"], "Text")
-            self.assertFalse(ask["WFAllowsMultilineText"])
-            self.assertNotIn("WFAskActionDefaultAnswer", ask)
-            post = actions[ids.index("downloadurl")]["WFWorkflowActionParameters"]
-            self.assertEqual(post["WFHTTPMethod"], "POST")
-            self.assertEqual(post["WFHTTPBodyType"], "JSON")
-            for uuid, expected_branch in (("token", post["WFHTTPHeaders"]), ("sentinel", actions[2])):
-                references = lambda tree: [item for item in walk(tree) if isinstance(item, dict)
-                                           and item.get("OutputUUID") == identifier(uuid)]
-                self.assertEqual(len(references(workflow)), 1)
-                self.assertEqual(references(workflow), references(expected_branch))
-            headers = post["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
-            self.assertEqual([(header["WFKey"]["Value"]["string"], header["WFValue"]["Value"]["string"])
-                              for header in headers], [
-                                 ("Authorization", "Bearer \ufffc"),
-                                 ("Content-Type", "application/json"),
-                                 ("User-Agent", "apple-health-mcp-shortcut/1.0"),
-                             ])
-            self.assertEqual(headers[0]["WFKey"]["Value"]["string"], "Authorization")
-            self.assertEqual(headers[0]["WFValue"]["Value"]["string"], "Bearer \ufffc")
-            url_refs = [item["OutputUUID"] for item in walk(post["WFURL"])
-                        if isinstance(item, dict) and "OutputUUID" in item]
-            self.assertEqual(url_refs, [identifier("endpoint")])
-            for action, name in zip(actions, ids, strict=True):
-                if name in ("alert", "notification"):
-                    self.assertNotIn("OutputUUID", repr(action))
+            self.assertEqual(actions[-1], {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.nothing",
+                "WFWorkflowActionParameters": {},
+            })
+            values = list(walk(actions))
+            for diagnostic in ("Report", "written", identifier("summary"), FIXTURE_TOKEN):
+                self.assertNotIn(diagnostic, values)
 
     def test_request_body_and_row_graph(self):
         for sleep in (False, True):
@@ -265,13 +288,13 @@ class ShortcutTests(unittest.TestCase):
                     },
                 })
 
-    def test_shows_sample_counts_and_server_written_without_exposing_inputs(self):
-        for sleep in (False, True):
-            with self.subTest(sleep=sleep):
+    def test_native_fixture_keeps_diagnostic_output(self):
+        for mode in ("populated", "empty"):
+            with self.subTest(mode=mode):
+                fixture = build(fixture=mode, fixture_url="http://127.0.0.1:18782/ingest")
+                actions = fixture["WFWorkflowActions"]
                 entries = {p["UUID"]: (a["WFWorkflowActionIdentifier"], p)
-                           for a in build(sleep)["WFWorkflowActions"]
-                           if "UUID" in (p := a["WFWorkflowActionParameters"])}
-                actions = build(sleep)["WFWorkflowActions"]
+                           for a in actions if "UUID" in (p := a["WFWorkflowActionParameters"])}
                 for metric in ("steps", "distance_km"):
                     action, count = entries[identifier(f"{metric}-count")]
                     self.assertTrue(action.endswith(".count"))
@@ -288,11 +311,11 @@ class ShortcutTests(unittest.TestCase):
                                  [identifier(name) for name in ("steps-count", "distance_km-count", "written")])
                 self.assertEqual(refs[-1]["Aggrandizements"], [{"Type": "WFCoercionVariableAggrandizement",
                                                                 "CoercionItemClass": "WFNumberContentItem"}])
-                self.assertTrue(actions[-1]["WFWorkflowActionIdentifier"].endswith(".showresult"))
-                show = actions[-1]["WFWorkflowActionParameters"]["Text"]["Value"]
-                self.assertEqual(show["attachmentsByRange"]["{0, 1}"]["OutputUUID"], identifier("summary"))
+                self.assertTrue(actions[-1]["WFWorkflowActionIdentifier"].endswith(".gettext"))
+                self.assertEqual(len(references(actions[-1], "summary")), 1)
+                self.assertNotIn("is.workflow.actions.showresult", list(walk(actions)))
 
-    def test_native_fixture_uses_shared_request_and_result_actions(self):
+    def test_native_fixture_uses_shared_guard_and_request_actions(self):
         url = "http://127.0.0.1:18782/ingest"
         for mode, lengths in (("populated", [2, 1]), ("empty", [0, 0])):
             fixture = build(fixture=mode, fixture_url=url)
@@ -304,12 +327,14 @@ class ShortcutTests(unittest.TestCase):
             self.assertFalse(by_kind(actions, "filter.health.quantity"))
             self.assertFalse(by_kind(actions, "ask"))
             production = build()["WFWorkflowActions"]
-            for kind in ("appendvariable", "text.combine", "getvalueforkey", "showresult"):
+            for kind in ("appendvariable", "text.combine"):
                 self.assertEqual(by_kind(actions, kind), by_kind(production, kind))
             fixture_post, = by_kind(actions, "downloadurl")
             production_post, = by_kind(production, "downloadurl")
             self.assertEqual(fixture_post["WFJSONValues"], production_post["WFJSONValues"])
             self.assertEqual(fixture_post["WFURL"], production_post["WFURL"])
+            self.assertEqual(fixture_post["WFHTTPHeaders"], production_post["WFHTTPHeaders"])
+            self.assertEqual(by_kind(actions, "text.match")[1], by_kind(production, "text.match")[1])
         with self.assertRaises(ValueError):
             build(fixture="empty", fixture_url="https://public.example/ingest")
 

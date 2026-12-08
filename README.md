@@ -31,7 +31,8 @@ npx wrangler secret put API_TOKEN --config wrangler.local.jsonc
 ```
 
 Supply a randomly generated bearer token of at least 32 characters at the
-Wrangler prompt. Manage the copy in your secret manager. Protected routes fail
+Wrangler prompt. Use ASCII letters, digits or `._~+/=-`, with no whitespace.
+Manage the copy in your secret manager. Protected routes fail
 closed until a valid secret is configured. Repeat the migration and deploy
 commands on upgrades. D1 tracks applied migrations, so rerunning them against an
 up-to-date database is a no-op. Deployments that already have a bound D1 database
@@ -58,40 +59,54 @@ shortcuts sign --mode anyone -i unsigned.shortcut -o Apple-Health-Sync.shortcut
 
 python3 shortcut/build_shortcut.py --with-sleep --output unsigned-sleep.shortcut
 plutil -lint unsigned-sleep.shortcut
-shortcuts sign --mode anyone -i unsigned-sleep.shortcut -o Apple-Health-Sync-With-Sleep.shortcut
+shortcuts sign --mode anyone -i unsigned-sleep.shortcut -o Apple-Health-Sync-Sleep.shortcut
 
 python3 shortcut/build_shortcut.py --watch --output unsigned-watch.shortcut
 plutil -lint unsigned-watch.shortcut
 shortcuts sign --mode anyone -i unsigned-watch.shortcut -o Apple-Health-Sync-Watch.shortcut
 ```
 
-Import the signed file on the iPhone. Enter your own direct HTTPS Worker URL
-ending in `/ingest`, with no query, fragment or redirects. Leave the second
-import value as `ASK_EACH_RUN`. Run manually with the iPhone unlocked, allow
-the requested Health and network permissions and enter the token at the run-time
-prompt. The prompt displays its entry on screen. The base version requests
-Steps and Walking + Running Distance. The optional version also requests Sleep.
-Active Energy can be sent through REST. A successful Shortcut notification
-requires at least one day accepted by the Worker. If no dates are accepted,
-check Health access and recent samples. Shortcuts may show its own error when
-the network action fails.
+Import the signed file on the iPhone. Fill in the two import questions once.
 
-Before relying on a generated Shortcut, verify import prompts, URL rejection,
-token cancellation and the wrong-token path on your iPhone. Compare Find Health
-Samples daily totals, units, date fields and the no-samples path to Health.
-For the sleep version, check category labels and sample start/end/duration
-properties on your iOS version and language. The run-time token prompt requires
-interaction. Review signing identity metadata before distributing a signed file.
+1. Enter your direct HTTPS Worker URL ending in `/ingest`, with no query,
+   fragment or redirects.
+2. Paste the exact Worker `API_TOKEN` with no `Bearer` prefix or whitespace.
+
+The configured copy stores both values in plain text, visible in its Shortcuts
+editor. When Shortcuts **iCloud Sync** is enabled, the configured copy also syncs
+to your other devices. To update the credentials, edit the first two Text
+actions or reimport the signed file. See [Sync shortcuts](https://support.apple.com/guide/shortcuts/sync-shortcuts-apdb3a4240b0/ios).
+
+Run the shortcut manually with the iPhone unlocked and grant the requested
+Health and network permissions. Choose **Always Allow** when Shortcuts offers
+it. The base version requests Steps and Walking + Running Distance. The Sleep
+version also requests Sleep. Active Energy can be sent through REST. Successful
+runs finish silently. Invalid setup stops with a prompt before Health or network
+access. If the token has the correct format but the value differs, the Worker
+returns HTTP 401.
+
+In Shortcuts, create a personal automation that runs the configured shortcut.
+Use a trigger that supports running without confirmation and enable that option
+in the automation settings. Apple's current guide places **Allow Running When
+Locked** under **Privacy**. Personal automations are disabled by default when
+synced to another device. HealthKit may block reads when the phone locks, even
+if the automation can run. See [Add automations](https://support.apple.com/guide/shortcuts/add-automations-apdfbdbd7123/ios)
+and [HealthKit privacy](https://developer.apple.com/documentation/healthkit/protecting-user-privacy).
+
+Shortcuts can still surface system permission prompts, HealthKit errors and
+network errors. Check the iPhone's Health permissions and recent samples if
+data is missing. For Sleep, verify category labels and sample start, end and
+duration on your iOS version and language.
 
 ### Apple Watch
 
-Import Apple-Health-Sync-Watch with the same URL and token settings. Choose
-all metrics or one section to fill in. Steps and distance upload first, followed
-by the selected sections in order: active calories and exercise minutes,
-resting heart rate, HRV (SDNN), stand hours, and sleep. The iPhone queries eight
-days of samples, or nine for sleep, to buffer the earliest boundary. The Worker
-only writes the seven calendar days ending on the phone's run date. The result
-shows each Find action's sample count and each section's own written-day count.
+Import Apple-Health-Sync-Watch with the same URL and token settings. It uploads
+steps and distance first, then active calories and exercise minutes, resting
+heart rate, HRV (SDNN), stand hours, and sleep in that order. The iPhone queries
+eight days of samples, or nine for sleep, to buffer the earliest boundary. The Worker
+only writes the seven calendar days ending on the phone's run date. If a
+section's response does not confirm success, the shortcut stops and the earlier
+uploads remain saved.
 
 Stand hours count distinct local clock hours with a Stood sample. Resting heart
 rate and HRV average distinct samples per source-local day. The same instant
@@ -100,13 +115,12 @@ existing 18:00 cutoff and unions overlapping intervals within each stage.
 Different stages may overlap across sources. An omitted stage preserves its
 previous value, including when Health removes a stage from an earlier night.
 
-An empty result leaves stored fields intact and the Shortcut continues. If
-Shortcuts raises No Samples Found or a permission error, earlier uploads are
-already saved. Rerun with a specific section, or use the base or Sleep-only
-Shortcut. The picker names and units come from macOS ActionKit. Verify the
-menu, Health permissions, units, locale-specific numbers and earliest day on
-the iPhone. The Watch Shortcut leaves out VO₂ max while its ActionKit unit
-is unverified. Use HAE v2 Day with an explicit mL/kg/min unit, or upload
+An empty sample list leaves stored fields intact. The macOS Catalyst Health
+action can show a system **No Samples Found** dialog for a metric with no
+visible data source. Verify how the iPhone handles that case in a background
+automation. Also verify Health permissions, units, locale-specific numbers and
+the earliest day on the iPhone. The Watch Shortcut leaves out VO₂ max while its
+ActionKit unit is unverified. Use HAE v2 Day with an explicit mL/kg/min unit, or upload
 `vo2_max` in mL/kg/min on its sampling date via standard JSON. HAE Apple
 Stand Hour summaries are skipped because the aggregate meaning is unverified.
 

@@ -1,0 +1,23 @@
+{
+  "valid": [
+    "0123456789abcdefghijklmnopqrstuv",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ._~+/=-",
+    "synthetic-native-shortcuts-local-only-token"
+  ],
+  "invalid": [
+    "",
+    "                                      ",
+    "Paste your API token",
+    "ASK_EACH_RUN",
+    "0123456789abcdefghijklmnopqrstu",
+    " 0123456789abcdefghijklmnopqrstuv",
+    "0123456789abcdefghijklmnopqrstuv ",
+    "\t0123456789abcdefghijklmnopqrstuv",
+    "0123456789abcdefghijklmnopqrstuv\n",
+    "0123456789abcdefghijklmnopqrstuv\r\n",
+    "0123456789abcdef\nghijklmnopqrstuv",
+    "Bearer 0123456789abcdefghijklmnopqrstuv",
+    "0123456789abcdefghijklmnopqrstuvé",
+    "0123456789abcdefghijklmnopqrstuv:"
+  ]
+}
