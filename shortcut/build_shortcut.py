@@ -87,7 +87,7 @@ def build(with_sleep=False):
 
     def format_date(name, property_name, pattern):
         add("format.date", name, WFDate=text(property_ref(property_name)),
-            WFDateFormatStyle="Custom", WFDateFormat="Custom", WFDateFormatString=pattern)
+            WFDateFormatStyle="Custom", WFDateFormat=pattern)
         return output(name, "Formatted Date")
 
     add("gettext", "endpoint", WFTextActionText=text(ENDPOINT))
@@ -95,7 +95,7 @@ def build(with_sleep=False):
     stop_unless_valid("sentinel-guard", output("sentinel", "Text"), 5,
                       "Delete and reimport this shortcut. Keep the token setting unchanged.",
                       WFConditionalActionString=text(SENTINEL))
-    add("text.match", "checked-url", text=attachment(output("endpoint", "Text")),
+    add("text.match", "checked-url", text=text(output("endpoint", "Text")),
         WFMatchTextPattern=r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/ingest\z",
         WFMatchTextCaseSensitive=True)
     stop_unless_valid("url-guard", output("checked-url", "Matches"), 101,

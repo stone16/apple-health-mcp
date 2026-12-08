@@ -41,7 +41,7 @@ class ShortcutTests(unittest.TestCase):
 
     def test_import_guards_and_credential_reference_graph(self):
         for sleep in (False, True):
-            workflow = build(sleep)
+            workflow = plistlib.loads(plistlib.dumps(build(sleep)))
             actions = workflow["WFWorkflowActions"]
             questions = workflow["WFWorkflowImportQuestions"]
             self.assertEqual([(q["ActionIndex"], q["ParameterKey"], q["DefaultValue"]) for q in questions],
@@ -51,6 +51,21 @@ class ShortcutTests(unittest.TestCase):
             ids = [action["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.") for action in actions]
             self.assertEqual(ids[:10], ["gettext", "gettext", "conditional", "alert", "exit", "conditional",
                                        "text.match", "conditional", "alert", "exit"])
+            matcher = actions[6]["WFWorkflowActionParameters"]
+            self.assertEqual(matcher["text"], {
+                "WFSerializationType": "WFTextTokenString",
+                "Value": {"string": "\ufffc", "attachmentsByRange": {
+                    "{0, 1}": {"Type": "ActionOutput", "OutputUUID": identifier("endpoint"),
+                               "OutputName": "Text"},
+                }},
+            })
+            self.assertEqual(matcher["WFMatchTextPattern"],
+                             r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/ingest\z")
+            self.assertTrue(matcher["WFMatchTextCaseSensitive"])
+            guard = actions[7]["WFWorkflowActionParameters"]
+            self.assertEqual(guard["WFCondition"], 101)
+            self.assertEqual(guard["WFInput"]["Variable"]["Value"]["OutputUUID"], matcher["UUID"])
+            self.assertLess(ids.index("exit", 7), ids.index("ask"))
             self.assertEqual(ids.count("ask"), 1)
             self.assertLess(ids.index("ask"), ids.index("filter.health.quantity"))
             self.assertFalse(any(any(word in name for word in ("file", "clipboard", "note")) for name in ids))
@@ -101,13 +116,17 @@ class ShortcutTests(unittest.TestCase):
                     self.assertEqual(len(date_formats), 2 if metric == "sleep" else 1)
                     for date_format, property_name in zip(date_formats, ("Start Date", "End Date")):
                         fmt = "yyyy-MM-dd'T'HH:mm:ssXXXXX" if metric == "sleep" else "yyyy-MM-dd"
-                        self.assertEqual(date_format["WFDateFormatString"], fmt)
+                        self.assertEqual(date_format["WFDateFormat"], fmt)
+                        self.assertNotIn("WFDateFormatString", date_format)
                         self.assertEqual(date_format["WFDateFormatStyle"], "Custom")
                         source, = date_format["WFDate"]["Value"]["attachmentsByRange"].values()
                         self.assertEqual(source["VariableName"], "Repeat Item")
                         self.assertEqual(source["Aggrandizements"][0]["PropertyName"], property_name)
-                        self.assertIn(date_format["UUID"], [ref.get("OutputUUID")
-                                                            for ref in line["attachmentsByRange"].values()])
+                        offset = len(metric) + (1 if property_name == "Start Date" else 3)
+                        self.assertEqual(line["attachmentsByRange"][f"{{{offset}, 1}}"], {
+                            "Type": "ActionOutput", "OutputUUID": date_format["UUID"],
+                            "OutputName": "Formatted Date",
+                        })
                     self.assertEqual(interior["appendvariable"]["WFVariableName"], "Lines")
                     self.assertEqual(interior["appendvariable"]["WFInput"]["Value"]["OutputUUID"],
                                      identifier(f"{metric}-line"))
