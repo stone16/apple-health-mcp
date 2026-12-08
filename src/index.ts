@@ -18,10 +18,33 @@ async function authenticate(request: Request, secret?: string) {
   return error("unauthorized", 401, { "WWW-Authenticate": "Bearer" });
 }
 
+type IngestErrorCode = "unauthorized" | "token_unconfigured" | "invalid_json" | "invalid_payload"
+  | "unsupported_content_type" | "body_too_large" | "invalid_body" | "too_many_days"
+  | "conflicting_values" | "internal_error";
+
+interface IngestDiagnostics {
+  contentType: "application/json" | "text/plain" | "missing" | "other";
+  bodyLength: number | null;
+  parsedRows: number | null;
+  errorCode: IngestErrorCode | null;
+}
+
+const mediaType = (request: Request) => request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+
+function ingestErrorCode(cause: unknown): IngestErrorCode {
+  if (!(cause instanceof InputError)) return "internal_error";
+  switch (cause.message) {
+    case "body_too_large": return "body_too_large";
+    case "invalid_body": return "invalid_body";
+    case "too_many_days": return "too_many_days";
+    default: return cause.message.startsWith("conflicting_") ? "conflicting_values" : "invalid_payload";
+  }
+}
+
 async function readBody(request: Request) {
   if (Number(request.headers.get("content-length")) > limit) throw new InputError("body_too_large");
   const reader = request.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return { text: "", bytes: 0 };
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let bytes = 0;
   let text = "";
@@ -33,7 +56,7 @@ async function readBody(request: Request) {
       if (bytes > limit) throw new InputError("body_too_large");
       text += decoder.decode(value, { stream: true });
     }
-    return text + decoder.decode();
+    return { text: text + decoder.decode(), bytes };
   } catch (cause) {
     await reader.cancel().catch(() => {});
     throw cause instanceof InputError ? cause : new InputError("invalid_body");
@@ -53,9 +76,12 @@ async function forward(url: string, written: number) {
   }
 }
 
-async function protectedRoute(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
+async function protectedRoute(request: Request, url: URL, env: Env, ctx: ExecutionContext, diagnostics?: IngestDiagnostics) {
   const denied = await authenticate(request, env.API_TOKEN);
-  if (denied) return denied;
+  if (denied) {
+    if (diagnostics) diagnostics.errorCode = denied.status === 401 ? "unauthorized" : "token_unconfigured";
+    return denied;
+  }
   if (url.pathname === "/mcp") {
     const origin = request.headers.get("Origin");
     const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map(value => value.trim()).filter(Boolean);
@@ -63,16 +89,22 @@ async function protectedRoute(request: Request, url: URL, env: Env, ctx: Executi
     return handleMcp(request, env);
   }
   if (request.method === "POST" && url.pathname === "/ingest") {
-    const contentType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-    const body = await readBody(request);
+    const contentType = mediaType(request);
+    const { text: body, bytes } = await readBody(request);
+    if (diagnostics) diagnostics.bodyLength = bytes;
+    const reject = (code: IngestErrorCode, status: number) => {
+      if (diagnostics) diagnostics.errorCode = code;
+      return error(code, status);
+    };
     let input: unknown = body;
     if (body.trim() && contentType === "application/json") {
-      try { input = JSON.parse(body); } catch { return error("invalid_json", 400); }
-      if (typeof input === "string") return error("invalid_payload", 400);
+      try { input = JSON.parse(body); } catch { return reject("invalid_json", 400); }
+      if (typeof input === "string") return reject("invalid_payload", 400);
     } else if (body.trim() && contentType !== "text/plain") {
-      return error("unsupported_content_type", 415);
+      return reject("unsupported_content_type", 415);
     }
     const { days, warnings } = parseIngest(input);
+    if (diagnostics) diagnostics.parsedRows = days.length;
     await write(env.DB, days);
     if (days.length && env.WEBHOOK_FORWARD_URL) ctx.waitUntil(forward(env.WEBHOOK_FORWARD_URL, days.length));
     return Response.json({ ok: true, written: days.length, warnings });
@@ -97,13 +129,21 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") return Response.json({ ok: true });
+    let diagnostics: IngestDiagnostics | undefined;
+    if (env.INGEST_DIAGNOSTICS === "1" && request.method === "POST" && url.pathname === "/ingest") {
+      const type = mediaType(request);
+      const contentType = type === "application/json" || type === "text/plain" ? type : type === undefined ? "missing" : "other";
+      diagnostics = { contentType, bodyLength: null, parsedRows: null, errorCode: null };
+    }
     let response: Response;
     try {
-      response = await protectedRoute(request, url, env, ctx);
+      response = await protectedRoute(request, url, env, ctx, diagnostics);
     } catch (cause) {
+      if (diagnostics) diagnostics.errorCode = ingestErrorCode(cause);
       response = cause instanceof InputError ? error(cause.message, cause.message === "body_too_large" ? 413 : 400)
         : error("internal_error", 500);
     }
+    if (diagnostics) console.log({ status: response.status, ...diagnostics });
     const headers = new Headers(response.headers);
     headers.set("Cache-Control", "no-store");
     return new Response(response.body, { status: response.status, headers });

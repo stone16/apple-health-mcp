@@ -1,4 +1,5 @@
 import plistlib
+import re
 import unittest
 
 from build_shortcut import ENDPOINT, SENTINEL, build, identifier
@@ -59,8 +60,11 @@ class ShortcutTests(unittest.TestCase):
                                "OutputName": "Text"},
                 }},
             })
-            self.assertEqual(matcher["WFMatchTextPattern"],
-                             r"\Ahttps://[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/ingest\z")
+            pattern = matcher["WFMatchTextPattern"].removesuffix(r"\z")
+            self.assertIsNone(re.fullmatch(pattern, ENDPOINT))
+            self.assertIsNone(re.fullmatch(pattern, "https://your-worker.example:443/ingest"))
+            self.assertIsNone(re.fullmatch(pattern, "http://127.0.0.1:18782/ingest"))
+            self.assertIsNotNone(re.fullmatch(pattern, "https://worker.example.net:8443/ingest"))
             self.assertTrue(matcher["WFMatchTextCaseSensitive"])
             guard = actions[7]["WFWorkflowActionParameters"]
             self.assertEqual(guard["WFCondition"], 101)
@@ -145,31 +149,53 @@ class ShortcutTests(unittest.TestCase):
                     },
                 })
 
-    def test_only_positive_written_count_shows_success(self):
+    def test_shows_sample_counts_and_server_written_without_exposing_inputs(self):
         for sleep in (False, True):
             with self.subTest(sleep=sleep):
-                actions = plistlib.loads(plistlib.dumps(build(sleep)))["WFWorkflowActions"]
-                result = actions[-10:]
-                self.assertEqual([action["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
-                                  for action in result],
-                                 ["downloadurl", "getvalueforkey", "conditional", "nothing", "notification",
-                                  "conditional", "nothing", "alert", "conditional", "nothing"])
-                post, lookup, condition, _, success, otherwise, _, failure, end, _ = (
-                    action["WFWorkflowActionParameters"] for action in result
-                )
-                self.assertEqual(lookup["WFInput"]["Value"]["OutputUUID"], post["UUID"])
+                entries = {p["UUID"]: (a["WFWorkflowActionIdentifier"], p)
+                           for a in build(sleep)["WFWorkflowActions"]
+                           if "UUID" in (p := a["WFWorkflowActionParameters"])}
+                actions = build(sleep)["WFWorkflowActions"]
+                for metric in ("steps", "distance_km"):
+                    action, count = entries[identifier(f"{metric}-count")]
+                    self.assertTrue(action.endswith(".count"))
+                    self.assertEqual(count["WFCountType"], "Items")
+                    self.assertEqual(count["Input"]["Value"]["OutputUUID"], identifier(metric))
+                lookup = entries[identifier("written")][1]
+                self.assertEqual(lookup["WFInput"]["Value"]["OutputUUID"], identifier("response"))
                 self.assertEqual(lookup["WFDictionaryKey"]["Value"]["string"], "written")
-                test_value = condition["WFInput"]["Variable"]["Value"]
-                self.assertEqual(test_value["OutputUUID"], lookup["UUID"])
-                self.assertEqual(test_value["Aggrandizements"], [{"Type": "WFCoercionVariableAggrandizement",
-                                                                 "CoercionItemClass": "WFNumberContentItem"}])
-                self.assertEqual(condition["WFCondition"], 2)
-                self.assertEqual(condition["WFNumberValue"], "0")
-                for mode, branch in enumerate((condition, otherwise, end)):
-                    self.assertEqual(branch["GroupingIdentifier"], identifier("result"))
-                    self.assertEqual(branch["WFControlFlowMode"], mode)
-                self.assertEqual(success["WFNotificationActionBody"], "Health days accepted.")
-                self.assertEqual(failure["WFAlertActionTitle"], "No health days accepted")
+                summary = entries[identifier("summary")][1]["WFTextActionText"]["Value"]
+                self.assertEqual(summary["string"],
+                                 "讀到步數樣本條數：\ufffc\n距離樣本條數：\ufffc\n伺服器 written 天數：\ufffc")
+                refs = list(summary["attachmentsByRange"].values())
+                self.assertEqual([ref["OutputUUID"] for ref in refs],
+                                 [identifier(name) for name in ("steps-count", "distance_km-count", "written")])
+                self.assertEqual(refs[-1]["Aggrandizements"], [{"Type": "WFCoercionVariableAggrandizement",
+                                                                "CoercionItemClass": "WFNumberContentItem"}])
+                self.assertTrue(actions[-1]["WFWorkflowActionIdentifier"].endswith(".showresult"))
+                show = actions[-1]["WFWorkflowActionParameters"]["Text"]["Value"]
+                self.assertEqual(show["attachmentsByRange"]["{0, 1}"]["OutputUUID"], identifier("summary"))
+
+    def test_native_fixture_uses_shared_request_and_result_actions(self):
+        url = "http://127.0.0.1:18782/ingest"
+        for mode, lengths in (("populated", [2, 1]), ("empty", [0, 0])):
+            fixture = build(fixture=mode, fixture_url=url)
+            self.assertEqual(fixture["WFWorkflowImportQuestions"], [])
+            actions = fixture["WFWorkflowActions"]
+            by_kind = lambda seq, kind: [action["WFWorkflowActionParameters"]
+                                         for action in seq if action["WFWorkflowActionIdentifier"].endswith("." + kind)]
+            self.assertEqual([len(p["WFItems"]) for p in by_kind(actions, "list")], lengths)
+            self.assertFalse(by_kind(actions, "filter.health.quantity"))
+            self.assertFalse(by_kind(actions, "ask"))
+            production = build()["WFWorkflowActions"]
+            for kind in ("appendvariable", "text.combine", "getvalueforkey", "showresult"):
+                self.assertEqual(by_kind(actions, kind), by_kind(production, kind))
+            fixture_post, = by_kind(actions, "downloadurl")
+            production_post, = by_kind(production, "downloadurl")
+            self.assertEqual(fixture_post["WFJSONValues"], production_post["WFJSONValues"])
+            self.assertEqual(fixture_post["WFURL"], production_post["WFURL"])
+        with self.assertRaises(ValueError):
+            build(fixture="empty", fixture_url="https://public.example/ingest")
 
 
 if __name__ == "__main__":

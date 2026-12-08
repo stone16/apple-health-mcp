@@ -12,6 +12,7 @@ export type Row = { date: string; updated_at: string } & Record<Field, number | 
 export interface Env {
   DB: D1Database;
   API_TOKEN?: string;
+  INGEST_DIAGNOSTICS?: string;
   TIMEZONE?: string;
   ALLOWED_ORIGINS?: string;
   WEBHOOK_FORWARD_URL?: string;

@@ -1,6 +1,7 @@
 import { applyD1Migrations, createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
+import type { Env } from "../src/db";
 import { parseIngest } from "../src/ingest";
 
 const bindings = {
@@ -10,7 +11,7 @@ const bindings = {
   API_TOKEN: "synthetic-test-token-for-local-workerd-only",
 };
 const auth = { authorization: `Bearer ${bindings.API_TOKEN}` };
-const req = (path: string, init?: RequestInit, overrides?: Partial<typeof bindings>, ctx = createExecutionContext()) =>
+const req = (path: string, init?: RequestInit, overrides?: Partial<Env>, ctx = createExecutionContext()) =>
   worker.fetch(new Request("https://worker.example" + path, init), { ...bindings, ...overrides }, ctx);
 const ingest = (payload: unknown, headers = auth) => req("/ingest", {
   method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(payload),
@@ -309,4 +310,34 @@ it("enforces the day cap and keeps payloads and credentials out of application l
   const logged = spies.flatMap(spy => spy.mock.calls).flat().map(String).join("\n");
   expect(logged).not.toContain(bindings.API_TOKEN);
   expect(logged).not.toContain(sample);
+});
+
+it("logs only allowlisted ingest diagnostics and preserves the auth-first boundary", async () => {
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const upload = (body: string, contentType: string, authorized = true, enabled = true) => req("/ingest", {
+    method: "POST",
+    headers: { ...(authorized ? auth : {}), "content-type": contentType },
+    body,
+  }, enabled ? { INGEST_DIAGNOSTICS: "1" } : undefined);
+  const malformed = "☃";
+  const statuses = await Promise.all([
+    upload("must not measure", "evil/payload", false),
+    upload(malformed, "application/json; charset=utf-8"),
+    upload('{"lines":" "}', "application/json"),
+    upload(`{"lines":"steps|${sample}|27"}`, "application/json"),
+    upload("body", "evil/payload"),
+  ]);
+  expect(statuses.map(response => response.status)).toEqual([401, 400, 200, 200, 415]);
+  expect(log.mock.calls).toHaveLength(5);
+  expect(log.mock.calls).toEqual(expect.arrayContaining([
+    [{ status: 401, contentType: "other", bodyLength: null, parsedRows: null, errorCode: "unauthorized" }],
+    [{ status: 400, contentType: "application/json", bodyLength: 3, parsedRows: null, errorCode: "invalid_json" }],
+    [{ status: 200, contentType: "application/json", bodyLength: 13, parsedRows: 0, errorCode: null }],
+    [{ status: 200, contentType: "application/json", bodyLength: 31, parsedRows: 1, errorCode: null }],
+    [{ status: 415, contentType: "other", bodyLength: 4, parsedRows: null, errorCode: "unsupported_content_type" }],
+  ]));
+  log.mockClear();
+  await upload(" ", "text/plain", true, false);
+  await req("/health", undefined, { INGEST_DIAGNOSTICS: "1" });
+  expect(log).not.toHaveBeenCalled();
 });
