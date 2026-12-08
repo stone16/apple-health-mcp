@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [cloudflareTest(async () => ({
     wrangler: { configPath: "./wrangler.jsonc" },
     miniflare: {
-      d1Databases: ["DB", "SCHEMA_DB"],
+      d1Databases: ["DB", "SCHEMA_DB", "LEGACY_DB"],
       bindings: {
         MIGRATIONS: await readD1Migrations("./migrations"),
         SCHEMA: readFileSync("schema.sql", "utf8"),

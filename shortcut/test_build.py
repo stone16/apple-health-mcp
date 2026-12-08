@@ -1,5 +1,10 @@
+import hashlib
+from pathlib import Path
 import plistlib
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from build_shortcut import ENDPOINT, SENTINEL, build, identifier
@@ -16,6 +21,103 @@ def walk(value):
 
 
 class ShortcutTests(unittest.TestCase):
+    def test_legacy_plists_match_frozen_bytes(self):
+        for sleep, digest in [
+            (False, "a05514f4a7db6475f3f267cf5fc948b1825701488bea3da2a81438b84391c8ba"),
+            (True, "d1cec8cd85935a83bfd2ce6730b82fb7e6a4ce248d04361fc2d9a2ad0d8f874a"),
+        ]:
+            self.assertEqual(hashlib.sha256(plistlib.dumps(build(sleep))).hexdigest(), digest)
+
+    def test_watch_cli_and_control_flow(self):
+        script = Path(__file__).with_name("build_shortcut.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, script, "--watch"], cwd=tmp, check=True)
+            candidate = (Path(tmp) / "Apple-Health-Sync-Watch.shortcut").read_bytes()
+            self.assertEqual(candidate, plistlib.dumps(build(watch=True)))
+            incompatible = subprocess.run([sys.executable, script, "--watch", "--with-sleep"],
+                                          cwd=tmp, capture_output=True, check=False)
+            self.assertEqual(incompatible.returncode, 2)
+        workflow = plistlib.loads(candidate)
+        self.assertEqual(workflow["WFWorkflowImportQuestions"], build()["WFWorkflowImportQuestions"])
+        actions = [(a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."),
+                    a["WFWorkflowActionParameters"]) for a in workflow["WFWorkflowActions"]]
+        self.assertEqual(actions[:11], [
+            (a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions."), a["WFWorkflowActionParameters"])
+            for a in build()["WFWorkflowActions"][:11]
+        ])
+        ids = [name for name, _ in actions]
+        self.assertEqual(ids.count("ask"), 1)
+        ask = ids.index("ask")
+        self.assertNotIn("WFAskActionDefaultAnswer", actions[ask][1])
+        menu = [(i, params) for i, (name, params) in enumerate(actions) if name == "choosefrommenu"]
+        self.assertEqual([p["WFControlFlowMode"] for _, p in menu], [0, 1, 1, 1, 1, 1, 1, 2])
+        self.assertEqual(len({p["GroupingIdentifier"] for _, p in menu}), 1)
+        self.assertEqual(menu[0][1]["WFMenuItems"], [p["WFMenuItemTitle"] for _, p in menu[1:-1]])
+        self.assertEqual(menu[-1][1]["UUID"], identifier("watch-mode"))
+        self.assertLess(menu[-1][0], ask)
+        self.assertLess(ask, ids.index("filter.health.quantity"))
+        keys = ["all", "activity", "rhr", "hrv", "stand", "sleep"]
+        for (index, _), key in zip(menu[1:-1], keys, strict=True):
+            self.assertEqual(actions[index + 1][1]["WFTextActionText"]["Value"]["string"], key)
+
+        expected = [
+            [("Steps", "count", "Day"), ("Walking + Running Distance", "km", "Day")],
+            [("Active Calories", "kcal", "Day"), ("Exercise Time", "min", "Day")],
+            [("Resting Heart Rate", "count/min", None)], [("Heart Rate Variability", "ms", None)],
+            [("Stand Hour", None, None)], [("Sleep", None, None)],
+        ]
+        pending = []
+        posts = []
+        token = identifier("token")
+        for index, (name, params) in enumerate(actions):
+            references = sum(isinstance(item, dict) and item.get("OutputUUID") == token for item in walk(params))
+            if name == "filter.health.quantity":
+                filters = params["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
+                label = filters[0]["Values"]["Enumeration"]["Value"]
+                unit = params.get("WFHKSampleFilteringUnit")
+                group = params.get("WFHKSampleFilteringGroupBy")
+                self.assertEqual(filters[1]["Values"]["Number"], "9" if label == "Sleep" else "8")
+                self.assertIs(params.get("WFHKSampleFilteringFillMissing"), False if group else None)
+                pending.append((label, unit, group))
+            if name == "downloadurl":
+                self.assertEqual(references, 1)
+                headers = params["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
+                header_by_name = {entry["WFKey"]["Value"]["string"]: entry["WFValue"] for entry in headers}
+                self.assertIn(token, plistlib.dumps(header_by_name["Authorization"]).decode())
+                self.assertEqual(header_by_name["User-Agent"]["Value"]["string"], "apple-health-mcp-shortcut/1.0")
+                self.assertEqual(pending, expected[len(posts)])
+                pending.clear()
+                posts.append(index)
+            else:
+                self.assertEqual(references, 0)
+        self.assertEqual(len(posts), 6)
+        for key, previous, post in zip(keys[1:], posts[:-1], posts[1:], strict=True):
+            matcher, = [i for i in range(previous + 1, post)
+                        if actions[i][1].get("UUID") == identifier(f"{key}-selected")]
+            pattern = actions[matcher][1]["WFMatchTextPattern"].removesuffix(r"\z")
+            self.assertEqual([choice for choice in keys if re.fullmatch(pattern, choice)], ["all", key])
+            branch_start = actions[matcher + 1][1]
+            self.assertEqual(branch_start["WFCondition"], 101)
+            self.assertEqual(ids[matcher + 3], "conditional")
+            self.assertEqual(actions[matcher + 3][1]["WFControlFlowMode"], 1)
+            branch_end = next(i for i in range(post + 1, len(actions))
+                              if actions[i][1].get("GroupingIdentifier") == branch_start["GroupingIdentifier"])
+            self.assertEqual(actions[branch_end][1]["WFControlFlowMode"], 2)
+            self.assertEqual(actions[branch_end - 1][1]["WFVariableName"], "Report")
+
+        dates = [params["WFDateFormat"] for name, params in actions if name == "format.date"]
+        self.assertEqual(dates.count("yyyy-MM-dd"), 5)
+        self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 5)
+        self.assertEqual([p["WFNumberFormatDecimalPlaces"] for n, p in actions if n == "format.number"], [6, 6])
+        self.assertEqual(ids.count("count"), 8)
+        for key in ["base", *keys[1:]]:
+            report, = [p["WFTextActionText"] for n, p in actions if p.get("UUID") == identifier(f"{key}-report-line")]
+            refs = [v["OutputUUID"] for v in walk(report) if isinstance(v, dict) and v.get("Type") == "ActionOutput"]
+            self.assertIn(identifier(f"{key}-written"), refs)
+            self.assertNotIn(identifier(f"{key}-response"), refs)
+        self.assertEqual(ids[-2:], ["text.combine", "showresult"])
+        self.assertNotIn(b"VO2 Max", candidate)
+
     def test_determinism_and_health_fields(self):
         for sleep in (False, True):
             with self.subTest(sleep=sleep):

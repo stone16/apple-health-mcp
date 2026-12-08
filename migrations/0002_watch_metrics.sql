@@ -1,0 +1,9 @@
+ALTER TABLE daily_metrics ADD COLUMN exercise_min REAL;
+ALTER TABLE daily_metrics ADD COLUMN stand_hours INTEGER;
+ALTER TABLE daily_metrics ADD COLUMN resting_hr REAL;
+ALTER TABLE daily_metrics ADD COLUMN hrv_ms REAL;
+ALTER TABLE daily_metrics ADD COLUMN vo2_max REAL;
+ALTER TABLE daily_metrics ADD COLUMN sleep_deep_hours REAL;
+ALTER TABLE daily_metrics ADD COLUMN sleep_rem_hours REAL;
+ALTER TABLE daily_metrics ADD COLUMN sleep_core_hours REAL;
+ALTER TABLE daily_metrics ADD COLUMN sleep_awake_hours REAL;

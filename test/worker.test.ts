@@ -1,7 +1,7 @@
 import { applyD1Migrations, createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import type { Env } from "../src/db";
+import { watchFields, type Env } from "../src/db";
 import { parseIngest } from "../src/ingest";
 
 const bindings = {
@@ -33,7 +33,7 @@ it("creates the same sqlite_master from source schema and repeatable migrations"
   const schema = (await catalog(env.SCHEMA_DB)).results;
   const migration = (await catalog(bindings.DB)).results;
   expect(migration).toHaveLength(2);
-  const normalize = (rows: typeof migration) => rows.map(row => ({ ...row, sql: String(row.sql).replace(/\s+/g, " ") }));
+  const normalize = (rows: typeof migration) => rows.map(row => ({ ...row, sql: String(row.sql).replace(/\s+/g, " ").replace(/\s*([,()])\s*/g, "$1") }));
   expect(normalize(migration)).toEqual(normalize(schema));
 });
 
@@ -108,7 +108,7 @@ it("reads the same Singapore calendar window in JSON and Markdown", async () => 
   expect(days).toBe(7);
   expect(rows.map(row => row.date)).toEqual(["2025-02-10", "2025-02-04"]);
   const md = await (await req("/api/latest.md", { headers: auth })).text();
-  expect(md.split("\n")[0]).toBe("| date | steps | distance_km | active_kcal | sleep_hours | weight_kg | sleep_raw | notes | updated_at |");
+  expect(md.split("\n")[0]).toBe("| date | steps | distance_km | active_kcal | sleep_hours | weight_kg | sleep_raw | notes | updated_at | " + watchFields.join(" | ") + " |");
   expect(md).toContain("| 2025-02-10 | 56 |");
   expect(md).toContain("| 2025-02-04 | 34 |");
   expect(md).toContain("&#60;tag&#62;&#124;synthetic");
@@ -272,11 +272,19 @@ it.each([legacy, modern])("lists and calls all four tools over %s", async versio
     expect(reply.result.isError).not.toBe(true);
     return JSON.parse(reply.result.content[0].text);
   };
-  await ingest({ date: "2025-02-10", steps: 5 });
+  await ingest({ date: "2025-02-09", vo2_max: 41.2 });
+  expect((await ingest({ date: "2025-02-10", steps: 5, stand_hours: 0, exercise_min: 2, hrv_ms: 12 })).status).toBe(200);
   expect(await call("log_weight", { weight_kg: 42 })).toEqual({ ok: true, date: "2025-02-10" });
-  expect(await call("get_daily_metrics", { date: "2025-02-10" })).toMatchObject({ steps: 5, weight_kg: 42 });
-  expect(await call("get_health_summary")).toMatchObject({ days_with_data: 1, latest_weight: 42 });
-  expect(await call("get_trends")).toMatchObject({ steps: { current: { average: 5, count: 1 }, difference: null } });
+  expect(await call("get_daily_metrics", { date: "2025-02-10" })).toMatchObject({ steps: 5, weight_kg: 42, exercise_min: 2, stand_hours: 0, hrv_ms: 12, vo2_max: null });
+  expect(await call("get_health_summary")).toMatchObject({
+    days_with_data: 2, latest_weight: 42, latest_vo2_max: 41.2, latest_vo2_max_date: "2025-02-09",
+    averages: { stand_hours: { average: 0, count: 1 }, resting_hr: { average: null, count: 0 } },
+  });
+  expect(await call("get_trends")).toMatchObject({
+    steps: { current: { average: 5, count: 1 }, difference: null },
+    stand_hours: { current: { average: 0, count: 1 } },
+    vo2_max: { current: { average: 41.2, count: 1 } },
+  });
   expect((await packet(await rpc("tools/call", { name: "log_weight", arguments: { weight_kg: -5 } }, version))).result.isError).toBe(true);
 });
 
@@ -340,4 +348,145 @@ it("logs only allowlisted ingest diagnostics and preserves the auth-first bounda
   await upload(" ", "text/plain", true, false);
   await req("/health", undefined, { INGEST_DIAGNOSTICS: "1" });
   expect(log).not.toHaveBeenCalled();
+});
+
+it("upgrades an independent 0001 database without rewriting any legacy column", async () => {
+  const db = env.LEGACY_DB as D1Database;
+  await applyD1Migrations(db, env.MIGRATIONS.slice(0, 1));
+  await db.prepare("INSERT INTO daily_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(sample, 0, 1.25, null, 7.5, '{"method":"synthetic"}', 42, "synthetic note", "2001-02-04T01:02:03.456Z").run();
+  const get = () => db.prepare("SELECT * FROM daily_metrics").first();
+  const legacyRow = await get();
+  expect(Object.keys(legacyRow!)).toHaveLength(9);
+  await applyD1Migrations(db, env.MIGRATIONS);
+  await applyD1Migrations(db, env.MIGRATIONS);
+  expect(await get()).toEqual({ ...legacyRow, ...Object.fromEntries(watchFields.map(field => [field, null])) });
+  expect(await db.prepare("SELECT count(*) AS count FROM d1_migrations").first("count")).toBe(2);
+});
+
+it("exposes all Watch columns over REST and preserves sparse zeroes and replay timestamps", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2001-02-04T00:00:00Z"));
+  const watch = Object.fromEntries(watchFields.map((field, i) => [field, i]));
+  await ingest({ date: sample, steps: 6, weight_kg: 42, ...watch });
+  const get = () => bindings.DB.prepare("SELECT * FROM daily_metrics").first();
+  const first = await get();
+  vi.setSystemTime(new Date("2001-02-04T01:00:00Z"));
+  await ingest([{ date: sample, steps: 6, hrv_ms: null }, { date: sample, exercise_min: 0, sleep_rem_hours: "" }]);
+  await ingest({ days: [{ date: sample, steps: 6 }] });
+  expect(await get()).toEqual(first);
+  for (const input of [{ exercise_min: -1 }, { resting_hr: "Infinity" }, { stand_hours: 2.5 }, { stand_hours: 25 }]) {
+    expect((await ingest({ date: sample, ...input })).status).toBe(400);
+  }
+  await ingest({ lines: "steps|2001-02-03|7\ndistance_km|2001-02-03|0" });
+  const { rows } = await (await req("/api/latest.json", { headers: auth })).json();
+  expect(rows).toEqual([expect.objectContaining({ steps: 7, distance_km: 0, weight_kg: 42, ...watch,
+    updated_at: "2001-02-04T01:00:00.000Z" })]);
+  const md = await (await req("/api/latest.md", { headers: auth })).text();
+  expect(md).toContain("| 2001-02-04T01:00:00.000Z | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |");
+});
+
+it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and isolates raw conflicts", async () => {
+  await ingest({ date: "2025-11-02", hrv_ms: 44 });
+  const submit = (lines: string[]) => ingest({ lines: lines.join("\n") });
+  const samples = [
+    "watch_window|2025-11-06",
+    "steps|2025-10-30|99",
+    "active_kcal|2025-10-31|1.234",
+    "exercise_min|2025-10-31|20",
+    "stand|2025-10-30T23:30:00-04:00|Stood",
+    "stand|2025-11-02T01:00:00-04:00|Stood",
+    "stand|2025-11-02T01:23:00-05:00|Stood",
+    "stand|2025-11-02T02:00:00-05:00|Stood",
+    "stand|2025-11-03T00:00:00-05:00|Idle",
+    "stand|2025-11-04T00:00:00-05:00|Unknown",
+    "resting_hr_sample|2025-11-02T23:59:00.100-05:00|54.000000",
+    "resting_hr_sample|2025-11-02T23:59:00.100-05:00|54,000000",
+    "resting_hr_sample|2025-11-02T23:59:00.101-05:00|60,000000",
+    "hrv_ms_sample|2025-11-02T08:00:00.999-05:00|25.000000",
+    "hrv_ms_sample|2025-11-02T08:00:00.999-05:00|26.000000",
+    "hrv_ms_sample|2025-11-03T08:00:00.123-05:00|1.234,125000",
+    "hrv_ms_sample|2025-11-03T09:00:00.124-05:00|1,234.375000",
+    "hrv_ms_sample|2025-11-03T10:00:00.125-05:00|1\u202f234,250000",
+    "hrv_ms_sample|2025-11-05T08:00:00.125-05:00|0,125000",
+  ];
+  expect(await (await submit(samples)).json()).toEqual({ ok: true, written: 4,
+    warnings: ["unknown_stand_value", "conflicting_watch_samples"] });
+  const get = async () => (await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all()).results;
+  const rows = await get();
+  expect(rows).toEqual([
+    expect.objectContaining({ date: "2025-10-31", steps: null, active_kcal: 1234, exercise_min: 20 }),
+    expect.objectContaining({ date: "2025-11-02", stand_hours: 2, resting_hr: 57, hrv_ms: 44 }),
+    expect.objectContaining({ date: "2025-11-03", stand_hours: 0, hrv_ms: 1234.25 }),
+    expect.objectContaining({ date: "2025-11-05", stand_hours: null, hrv_ms: 0.125 }),
+  ]);
+  await submit(samples.reverse());
+  expect(await (await submit(["watch_window|2025-11-06"])).json()).toEqual({ ok: true, written: 0, warnings: [] });
+  expect(await get()).toEqual(rows);
+  const raw = ["stand|2025-11-02T01:00:00-04:00|Stood", "stand|2025-11-03T01:00:00-05:00|Idle",
+    "hrv_ms_sample|2025-11-03T08:00:00.100-05:00|1.125"];
+  expect(await (await submit(raw)).json()).toEqual({ ok: true, written: 1, warnings: ["incomplete_watch_day"] });
+  expect(await (await submit(["since|2025-11-02T00:00:00-04:00", ...raw])).json())
+    .toEqual({ ok: true, written: 2, warnings: [] });
+  expect((await get())[2].hrv_ms).toBe(1.125);
+});
+
+it("unions each sleep stage independently and preserves totals, omitted stages and the window edge", async () => {
+  await ingest([{ date: sample, sleep_hours: 8, sleep_deep_hours: 2 }, { date: "2001-02-04", sleep_deep_hours: 2 }]);
+  const lines = [
+    "since|2001-02-02T23:00:00+08:00",
+    "sleep|2001-02-02T23:00:00+08:00|2001-02-03T01:00:00+08:00|Deep|",
+    "sleep|2001-02-03T23:00:00+08:00|2001-02-04T03:00:00+08:00|Core|",
+    "sleep|2001-02-04T02:00:00+08:00|2001-02-04T04:00:00+08:00|Core|",
+    "sleep|2001-02-04T03:00:00+08:00|2001-02-04T06:00:00+08:00|REM|",
+    "sleep|2001-02-04T05:00:00+08:00|2001-02-04T07:00:00+08:00|Awake|",
+    "sleep|2001-02-04T17:30:00+08:00|2001-02-04T18:00:00+08:00|Deep|",
+  ].join("\n");
+  const response = await req("/ingest", { method: "POST", headers: { ...auth, "content-type": "text/plain" }, body: lines });
+  expect(await response.json()).toEqual({ ok: true, written: 2, warnings: ["incomplete_sleep_day"] });
+  const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+  expect(results).toEqual([
+    expect.objectContaining({ date: sample, sleep_hours: 8, sleep_deep_hours: 2 }),
+    expect.objectContaining({ date: "2001-02-04", sleep_hours: 7, sleep_deep_hours: 2,
+      sleep_core_hours: 5, sleep_rem_hours: 3, sleep_awake_hours: 2, sleep_raw: '{"method":"interval_union"}' }),
+    expect.objectContaining({ date: "2001-02-05", sleep_hours: 0.5, sleep_deep_hours: 0.5, sleep_rem_hours: null }),
+  ]);
+});
+
+it("writes sleep from the buffered first Watch night and only an observed awake stage", async () => {
+  const lines = [
+    "watch_window|2001-02-09",
+    "sleep|2001-02-02T05:00:00.000+08:00|2001-02-02T06:00:00.000+08:00|Deep|",
+    "sleep|2001-02-02T23:00:00.000+08:00|2001-02-03T05:00:00.000+08:00|Core|",
+    "sleep|2001-02-04T05:00:00.000+08:00|2001-02-04T05:30:00.000+08:00|Awake|",
+    "sleep|2001-02-09T18:00:00.000+08:00|2001-02-09T19:00:00.000+08:00|REM|",
+  ].join("\n");
+  expect(await (await ingest({ lines })).json()).toEqual({ ok: true, written: 2, warnings: [] });
+  const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+  expect(results).toEqual([
+    expect.objectContaining({ date: sample, sleep_hours: 6, sleep_core_hours: 6, sleep_deep_hours: null }),
+    expect.objectContaining({ date: "2001-02-04", sleep_hours: null, sleep_raw: null, sleep_awake_hours: 0.5 }),
+  ]);
+});
+
+it("reads HAE Watch day metrics, accepts explicit sleep zeros and skips unknown Watch units", async () => {
+  const date = "2001-02-03 23:30:00 -0800";
+  const metric = (name, units, qty) => ({ name, units, data: [{ date, qty }] });
+  await ingest({ date: sample, sleep_core_hours: 4, hrv_ms: 12 });
+  const response = await ingest({ data: { metrics: [
+    metric("Apple Exercise Time", "min", 0), metric("Resting Heart Rate", "count/min", 61),
+    metric("Heart Rate Variability (SDNN)", "s", 12), metric("apple_stand_hour", "count", 5),
+    metric("vo2_max", "mL/kg/min", 42.25), metric("Step Count", "count", 3),
+    { name: "sleep_analysis", units: "hr", data: [{ date, totalSleep: 7, deep: 0, rem: 2 }] },
+  ] } });
+  expect(await response.json()).toEqual({ ok: true, written: 1, warnings: ["unknown_watch_unit"] });
+  expect(await bindings.DB.prepare("SELECT * FROM daily_metrics").first()).toMatchObject({
+    date: sample, exercise_min: 0, resting_hr: 61, hrv_ms: 12, stand_hours: null, vo2_max: 42.25, steps: 3,
+    sleep_deep_hours: 0, sleep_core_hours: 4, sleep_rem_hours: 2, sleep_awake_hours: null,
+    sleep_raw: '{"deep":0,"rem":2}',
+  });
+  expect((await ingest({ data: { metrics: [metric("Step Count", "unknown", 3)] } })).status).toBe(400);
+  expect(await (await ingest({ data: { metrics: [metric("Heart Rate Variability (SDNN)", "ms", 0)] } })).json())
+    .toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await bindings.DB.prepare("SELECT hrv_ms FROM daily_metrics").first("hrv_ms")).toBe(0);
 });

@@ -73,7 +73,19 @@ def health_filter(kind, days):
     })
 
 
-def build(with_sleep=False, *, fixture=None, fixture_url=None):
+BASE_METRICS = (("steps", "Steps", "count"), ("distance_km", "Walking + Running Distance", "km"))
+WATCH_SEGMENTS = (
+    ("activity", "活動", (("active_kcal", "Active Calories", "kcal"), ("exercise_min", "Exercise Time", "min"))),
+    ("rhr", "靜息心率", (("resting_hr_sample", "Resting Heart Rate", "count/min"),)),
+    ("hrv", "心率變異性", (("hrv_ms_sample", "Heart Rate Variability", "ms"),)),
+    ("stand", "站立", (("stand", "Stand Hour", None),)),
+    ("sleep", "睡眠", (("sleep", "Sleep", None),)),
+)
+
+
+def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
+    if watch and (with_sleep or fixture is not None):
+        raise ValueError("Watch mode is separate from Sleep mode and native fixtures.")
     if fixture is not None and (with_sleep or not re.fullmatch(
         FIXTURE_URL_PATTERN.removesuffix(r"\z"), fixture_url or ""
     )):
@@ -103,6 +115,76 @@ def build(with_sleep=False, *, fixture=None, fixture_url=None):
             WFDateFormatStyle="Custom", WFDateFormat=pattern)
         return output(name, "Formatted Date")
 
+    def post(lines, response_name):
+        add("downloadurl", response_name, WFURL=text(output("endpoint", "Text")), WFHTTPMethod="POST",
+            WFHTTPBodyType="JSON", WFHTTPHeaders=dictionary(
+                Authorization=text("Bearer ", output("token", "Provided Input" if fixture is None else "Text")),
+                **{"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")},
+            ),
+            WFJSONValues=dictionary(lines=text(lines)))
+
+    def response_field(response_name, key, name):
+        add("getvalueforkey", name, WFInput=attachment(output(response_name, "Contents of URL")),
+            WFDictionaryKey=text(key), WFGetDictionaryValueType="Value")
+        ref = output(name, "Dictionary Value")
+        ref["Aggrandizements"] = [{"Type": "WFCoercionVariableAggrandizement",
+                                  "CoercionItemClass": "WFNumberContentItem"}]
+        return ref
+
+    def start_repeat(metric, samples):
+        group = identifier(f"{metric}-repeat")
+        add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0, WFInput=attachment(samples))
+        return group
+
+    def append_line(metric, parts, variable="Lines"):
+        add("gettext", f"{metric}-line", WFTextActionText=text(*parts))
+        add("appendvariable", WFVariableName=variable, WFInput=attachment(output(f"{metric}-line", "Text")))
+
+    def collect_watch(key, title, metrics):
+        add("setvariable", WFVariableName="Lines", WFInput=attachment(output("watch-window", "Text")))
+        counts = []
+        for metric, kind, unit in metrics:
+            raw = metric.endswith("_sample") or unit is None
+            params = {"WFContentItemFilter": health_filter(kind, 9 if metric == "sleep" else 8),
+                      "WFContentItemLimitEnabled": False}
+            if unit:
+                params["WFHKSampleFilteringUnit"] = unit
+                if not raw:
+                    params.update(WFHKSampleFilteringGroupBy="Day", WFHKSampleFilteringFillMissing=False)
+            add("nothing")
+            add("filter.health.quantity", metric, **params)
+            samples = output(metric, "Health Samples")
+            add("count", f"{metric}-count", Input=attachment(samples), WFCountType="Items")
+            counts.extend([f"｜{kind}：", output(f"{metric}-count", "Count")])
+            group = start_repeat(metric, samples)
+            pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" if raw else "yyyy-MM-dd"
+            start = format_date(f"{metric}-start", property_ref("Start Date"), pattern)
+            value = property_ref("Value")
+            if metric.endswith("_sample"):
+                add("format.number", f"{metric}-quantity", WFNumber=attachment(value),
+                    WFNumberFormatDecimalPlaces=6)
+                value = output(f"{metric}-quantity", "Formatted Number")
+            elif metric in ("distance_km", "active_kcal", "exercise_min"):
+                add("round", f"{metric}-quantity", WFInput=attachment(value),
+                    WFRoundTo="Hundredths" if metric == "distance_km" else "Ones", WFRoundMode="Normal")
+                value = output(f"{metric}-quantity", "Rounded Number")
+            parts = [f"{metric}|", start, "|", value]
+            if metric == "sleep":
+                end = format_date("sleep-end", property_ref("End Date"), pattern)
+                parts = ["sleep|", start, "|", end, "|", value, "|", property_ref("Duration")]
+            append_line(metric, parts)
+            add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+        add("text.combine", f"{key}-lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
+            WFTextSeparator="New Lines")
+        response_name = f"{key}-response"
+        post(output(f"{key}-lines", "Combined Text"), response_name)
+        ok = response_field(response_name, "ok", f"{key}-ok")
+        add("gettext", f"{key}-ok-text", WFTextActionText=text(ok))
+        stop_unless_valid(f"{key}-write-guard", output(f"{key}-ok-text", "Text"), 5,
+                          f"{title}上傳失敗。先前已完成的上傳會保留。", WFConditionalActionString=text("1"))
+        written = response_field(response_name, "written", f"{key}-written")
+        append_line(f"{key}-report", [title, *counts, "｜本段 written：", written], variable="Report")
+
     add("gettext", "endpoint", WFTextActionText=text(fixture_url if fixture is not None else ENDPOINT))
     add("gettext", "sentinel", WFTextActionText=text(SENTINEL))
     stop_unless_valid("sentinel-guard", output("sentinel", "Text"), 5,
@@ -113,76 +195,97 @@ def build(with_sleep=False, *, fixture=None, fixture_url=None):
         WFMatchTextCaseSensitive=True)
     stop_unless_valid("url-guard", output("checked-url", "Matches"), 101,
                       "Replace the example address with your HTTPS Worker URL ending in /ingest.")
+    if watch:
+        choices = [("all", "全部"), *((key, title) for key, title, _ in WATCH_SEGMENTS)]
+        menu_group = identifier("watch-menu")
+        add("choosefrommenu", GroupingIdentifier=menu_group, WFControlFlowMode=0,
+            WFMenuPrompt=text("每次先同步步數和距離。選擇接著同步的資料。"),
+            WFMenuItems=[title for _, title in choices])
+        for key, title in choices:
+            add("choosefrommenu", GroupingIdentifier=menu_group, WFControlFlowMode=1, WFMenuItemTitle=title)
+            add("gettext", WFTextActionText=text(key))
+        add("choosefrommenu", "watch-mode", GroupingIdentifier=menu_group, WFControlFlowMode=2)
+
     if fixture is None:
         add("ask", "token", WFInputType="Text", WFAskActionPrompt="API token for this run",
             WFAllowsMultilineText=False)
     else:
         add("gettext", "token", WFTextActionText=text(FIXTURE_TOKEN))
 
-    add("gettext", "empty-lines", WFTextActionText=text(" "))
-    add("setvariable", WFVariableName="Lines", WFInput=attachment(output("empty-lines", "Text")))
-    metrics = [("steps", "Steps", "count"), ("distance_km", "Walking + Running Distance", "km")]
-    if with_sleep:
-        metrics.append(("sleep", "Sleep", None))
-    for metric, kind, unit in metrics:
-        params = {"WFContentItemFilter": health_filter(kind, 8 if unit else 9),
-                  "WFContentItemLimitEnabled": False}
-        if unit:
-            params.update(WFHKSampleFilteringGroupBy="Day", WFHKSampleFilteringUnit=unit,
-                          WFHKSampleFilteringFillMissing=False)
-        add("nothing")
-        if fixture is None:
-            add("filter.health.quantity", metric, **params)
-            samples = output(metric, "Health Samples")
-            date_source = property_ref("Start Date")
-            value = property_ref("Value")
-        else:
-            dates = ["2001-02-03", "2001-02-04"] if metric == "steps" else ["2001-02-03"]
-            add("list", metric, WFItems=dates if fixture == "populated" else [])
-            samples = output(metric, "List")
-            date_source = {"Type": "Variable", "VariableName": "Repeat Item"}
-            add("number", f"{metric}-fixture-value", WFNumberActionNumber=27 if metric == "steps" else 1.25)
-            value = output(f"{metric}-fixture-value", "Number")
-        if unit:
-            add("count", f"{metric}-count", Input=attachment(samples), WFCountType="Items")
-        group = identifier(f"{metric}-repeat")
-        add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=0,
-            WFInput=attachment(samples))
-        pattern = "yyyy-MM-dd" if unit else "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        start = format_date(f"{metric}-start", date_source, pattern)
-        if metric == "distance_km":
-            add("round", "rounded-distance", WFInput=attachment(value),
-                WFRoundTo="Hundredths", WFRoundMode="Normal")
-            value = output("rounded-distance", "Rounded Number")
-        parts = [f"{metric}|", start, "|", value]
-        if metric == "sleep":
-            end = format_date("sleep-end", property_ref("End Date"), pattern)
-            parts = ["sleep|", start, "|", end, "|",
-                     value, "|", property_ref("Duration")]
-        add("gettext", f"{metric}-line", WFTextActionText=text(*parts))
-        add("appendvariable", WFVariableName="Lines", WFInput=attachment(output(f"{metric}-line", "Text")))
-        add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
+    if watch:
+        add("currentdate", "watch-now")
+        date = format_date("watch-date", output("watch-now", "Current Date"), "yyyy-MM-dd")
+        add("gettext", "watch-window", WFTextActionText=text("watch_window|", date))
+        add("gettext", "report-heading", WFTextActionText=text("各段樣本條數與寫入天數"))
+        add("setvariable", WFVariableName="Report", WFInput=attachment(output("report-heading", "Text")))
+        collect_watch("base", "基礎", BASE_METRICS)
+        for key, title, metrics in WATCH_SEGMENTS:
+            # Use the same Match Text / has no value conditional as the URL guard.
+            match_name = f"{key}-selected"
+            add("text.match", match_name, text=text(output("watch-mode", "Menu Result")),
+                WFMatchTextPattern=rf"\A(?:all|{key})\z", WFMatchTextCaseSensitive=True)
+            branch(match_name, 0, WFInput={"Type": "Variable", "Variable": attachment(output(match_name, "Matches"))},
+                   WFCondition=101)
+            add("nothing")
+            branch(match_name, 1)
+            collect_watch(key, title, metrics)
+            branch(match_name, 2)
+        add("text.combine", "watch-report", text=attachment({"Type": "Variable", "VariableName": "Report"}),
+            WFTextSeparator="New Lines")
+        add("showresult", Text=text(output("watch-report", "Combined Text")))
+    else:
+        add("gettext", "empty-lines", WFTextActionText=text(" "))
+        add("setvariable", WFVariableName="Lines", WFInput=attachment(output("empty-lines", "Text")))
+        metrics = list(BASE_METRICS)
+        if with_sleep:
+            metrics.append(("sleep", "Sleep", None))
+        for metric, kind, unit in metrics:
+            params = {"WFContentItemFilter": health_filter(kind, 8 if unit else 9),
+                      "WFContentItemLimitEnabled": False}
+            if unit:
+                params.update(WFHKSampleFilteringGroupBy="Day", WFHKSampleFilteringUnit=unit,
+                              WFHKSampleFilteringFillMissing=False)
+            add("nothing")
+            if fixture is None:
+                add("filter.health.quantity", metric, **params)
+                samples = output(metric, "Health Samples")
+                date_source = property_ref("Start Date")
+                value = property_ref("Value")
+            else:
+                dates = ["2001-02-03", "2001-02-04"] if metric == "steps" else ["2001-02-03"]
+                add("list", metric, WFItems=dates if fixture == "populated" else [])
+                samples = output(metric, "List")
+                date_source = {"Type": "Variable", "VariableName": "Repeat Item"}
+                add("number", f"{metric}-fixture-value", WFNumberActionNumber=27 if metric == "steps" else 1.25)
+                value = output(f"{metric}-fixture-value", "Number")
+            if unit:
+                add("count", f"{metric}-count", Input=attachment(samples), WFCountType="Items")
+            group = start_repeat(metric, samples)
+            pattern = "yyyy-MM-dd" if unit else "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+            start = format_date(f"{metric}-start", date_source, pattern)
+            if metric == "distance_km":
+                add("round", "rounded-distance", WFInput=attachment(value),
+                    WFRoundTo="Hundredths", WFRoundMode="Normal")
+                value = output("rounded-distance", "Rounded Number")
+            parts = [f"{metric}|", start, "|", value]
+            if metric == "sleep":
+                end = format_date("sleep-end", property_ref("End Date"), pattern)
+                parts = ["sleep|", start, "|", end, "|",
+                         value, "|", property_ref("Duration")]
+            append_line(metric, parts)
+            add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
 
-    add("text.combine", "lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
-        WFTextSeparator="New Lines")
-    add("downloadurl", "response", WFURL=text(output("endpoint", "Text")), WFHTTPMethod="POST",
-        WFHTTPBodyType="JSON", WFHTTPHeaders=dictionary(
-            Authorization=text("Bearer ", output("token", "Provided Input" if fixture is None else "Text")),
-            **{"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")},
-        ),
-        WFJSONValues=dictionary(lines=text(output("lines", "Combined Text"))))
-    add("getvalueforkey", "written", WFInput=attachment(output("response", "Contents of URL")),
-        WFDictionaryKey=text("written"), WFGetDictionaryValueType="Value")
-    written = output("written", "Dictionary Value")
-    written["Aggrandizements"] = [{"Type": "WFCoercionVariableAggrandizement",
-                                   "CoercionItemClass": "WFNumberContentItem"}]
-    summary = text("讀到步數樣本條數：", output("steps-count", "Count"),
-                   "\n距離樣本條數：", output("distance_km-count", "Count"),
-                   "\n伺服器 written 天數：", written)
-    add("gettext", "summary", WFTextActionText=summary)
-    add("showresult", Text=text(output("summary", "Text")))
-    if fixture is not None:
-        add("gettext", WFTextActionText=text(output("summary", "Text")))
+        add("text.combine", "lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
+            WFTextSeparator="New Lines")
+        post(output("lines", "Combined Text"), "response")
+        written = response_field("response", "written", "written")
+        summary = text("讀到步數樣本條數：", output("steps-count", "Count"),
+                       "\n距離樣本條數：", output("distance_km-count", "Count"),
+                       "\n伺服器 written 天數：", written)
+        add("gettext", "summary", WFTextActionText=summary)
+        add("showresult", Text=text(output("summary", "Text")))
+        if fixture is not None:
+            add("gettext", WFTextActionText=text(output("summary", "Text")))
     return {
         "WFWorkflowActions": actions,
         "WFWorkflowClientVersion": "3036.0.4",
@@ -200,7 +303,9 @@ def build(with_sleep=False, *, fixture=None, fixture_url=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--with-sleep", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--with-sleep", action="store_true")
+    modes.add_argument("--watch", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--native-fixture", choices=("populated", "empty"))
     parser.add_argument("--fixture-url")
@@ -209,8 +314,12 @@ def main():
         parser.error("--native-fixture requires an explicit --output")
     if args.fixture_url is not None and args.native_fixture is None:
         parser.error("--fixture-url requires --native-fixture")
-    name = "Apple-Health-Sync-With-Sleep.shortcut" if args.with_sleep else "Apple-Health-Sync.shortcut"
-    (args.output or Path(name)).write_bytes(plistlib.dumps(build(args.with_sleep, fixture=args.native_fixture, fixture_url=args.fixture_url)))
+    if args.watch and args.native_fixture is not None:
+        parser.error("--watch cannot be used with --native-fixture")
+    suffix = "-Watch" if args.watch else "-With-Sleep" if args.with_sleep else ""
+    name = f"Apple-Health-Sync{suffix}.shortcut"
+    workflow = build(args.with_sleep, watch=args.watch, fixture=args.native_fixture, fixture_url=args.fixture_url)
+    (args.output or Path(name)).write_bytes(plistlib.dumps(workflow))
 
 
 if __name__ == "__main__":

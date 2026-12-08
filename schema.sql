@@ -7,5 +7,14 @@ CREATE TABLE daily_metrics (
   sleep_raw TEXT,
   weight_kg REAL,
   notes TEXT,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  exercise_min REAL,
+  stand_hours INTEGER,
+  resting_hr REAL,
+  hrv_ms REAL,
+  vo2_max REAL,
+  sleep_deep_hours REAL,
+  sleep_rem_hours REAL,
+  sleep_core_hours REAL,
+  sleep_awake_hours REAL
 );

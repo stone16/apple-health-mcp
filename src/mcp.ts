@@ -1,6 +1,6 @@
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { average, numericFields, shift, today, validDate, windowRows, write, type Env } from "./db";
+import { average, numericFields, watchFields, shift, today, validDate, windowRows, write, type Env } from "./db";
 
 const dateSchema = z.string().refine(validDate, "Invalid calendar date");
 const daysSchema = (minimum: number) => z.number().int().min(minimum).max(90).default(7);
@@ -11,14 +11,17 @@ export function handleMcp(request: Request, env: Env) {
     const server = new McpServer({ name: "apple-health-mcp", version: "1.0.0" });
     const readOnly = { readOnlyHint: true, openWorldHint: false };
     server.registerTool("get_health_summary", {
-      description: "Read recent daily rows, activity and sleep averages, and the latest weight.",
+      description: "Read recent daily rows, activity, sleep and Watch averages, and latest weight and VO₂ max.",
       inputSchema: z.object({ days: daysSchema(1) }), annotations: readOnly,
     }, async ({ days }) => {
       const rows = await windowRows(env.DB, today(env.TIMEZONE), days);
+      const latestVo2 = rows.find(row => row.vo2_max !== null);
       return result({
         rows, days_with_data: rows.length,
-        averages: Object.fromEntries((["steps", "distance_km", "sleep_hours"] as const)
+        averages: Object.fromEntries((["steps", "distance_km", "sleep_hours", "active_kcal", ...watchFields] as const)
           .map(field => [field, average(rows, field)])),
+        latest_vo2_max: latestVo2?.vo2_max ?? null,
+        latest_vo2_max_date: latestVo2?.date ?? null,
         latest_weight: rows.find(row => row.weight_kg !== null)?.weight_kg ?? null,
       });
     });

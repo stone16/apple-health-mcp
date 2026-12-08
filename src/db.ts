@@ -1,11 +1,25 @@
-export const numericFields = {
+const baseNumericFields = {
   steps: [0, 200000],
   distance_km: [0, 500],
   active_kcal: [0, 20000],
   sleep_hours: [0, 24],
   weight_kg: [1, 500],
 } as const;
-export const fields = [...Object.keys(numericFields) as (keyof typeof numericFields)[], "sleep_raw", "notes"] as const;
+const watchNumericFields = {
+  exercise_min: [0, Infinity],
+  stand_hours: [0, 24],
+  resting_hr: [0, Infinity],
+  hrv_ms: [0, Infinity],
+  vo2_max: [0, Infinity],
+  sleep_deep_hours: [0, Infinity],
+  sleep_rem_hours: [0, Infinity],
+  sleep_core_hours: [0, Infinity],
+  sleep_awake_hours: [0, Infinity],
+} as const;
+export const numericFields = { ...baseNumericFields, ...watchNumericFields };
+export const watchFields = Object.keys(watchNumericFields) as (keyof typeof watchNumericFields)[];
+export const baseFields = [...Object.keys(baseNumericFields) as (keyof typeof baseNumericFields)[], "sleep_raw", "notes"] as const;
+export const fields = [...baseFields, ...watchFields] as const;
 export type Field = typeof fields[number];
 export type Day = { date: string } & Partial<Record<Field, number | string>>;
 export type Row = { date: string; updated_at: string } & Record<Field, number | string | null>;
@@ -56,7 +70,16 @@ export async function windowRows(db: D1Database, end: string, days: number): Pro
   return results;
 }
 
+export function mean(values: number[]): number | null {
+  if (!values.length) return null;
+  const sum = values.reduce((total, value) => total + value, 0);
+  // Keep the existing arithmetic for ordinary samples, with an overflow-safe
+  // mean for the new quantities that have no arbitrary upper bound.
+  return Number.isFinite(sum) ? sum / values.length
+    : values.reduce((average, value, i) => average + (value - average) / (i + 1), 0);
+}
+
 export function average(rows: Row[], field: keyof typeof numericFields) {
   const values = rows.map(row => row[field]).filter((value): value is number => typeof value === "number");
-  return { average: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null, count: values.length };
+  return { average: mean(values), count: values.length };
 }

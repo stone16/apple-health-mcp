@@ -59,6 +59,10 @@ shortcuts sign --mode anyone -i unsigned.shortcut -o Apple-Health-Sync.shortcut
 python3 shortcut/build_shortcut.py --with-sleep --output unsigned-sleep.shortcut
 plutil -lint unsigned-sleep.shortcut
 shortcuts sign --mode anyone -i unsigned-sleep.shortcut -o Apple-Health-Sync-With-Sleep.shortcut
+
+python3 shortcut/build_shortcut.py --watch --output unsigned-watch.shortcut
+plutil -lint unsigned-watch.shortcut
+shortcuts sign --mode anyone -i unsigned-watch.shortcut -o Apple-Health-Sync-Watch.shortcut
 ```
 
 Import the signed file on the iPhone. Enter your own direct HTTPS Worker URL
@@ -78,6 +82,33 @@ Samples daily totals, units, date fields and the no-samples path to Health.
 For the sleep version, check category labels and sample start/end/duration
 properties on your iOS version and language. The run-time token prompt requires
 interaction. Review signing identity metadata before distributing a signed file.
+
+### Apple Watch
+
+Import Apple-Health-Sync-Watch with the same URL and token settings. Choose
+all metrics or one section to fill in. Steps and distance upload first, followed
+by the selected sections in order: active calories and exercise minutes,
+resting heart rate, HRV (SDNN), stand hours, and sleep. The iPhone queries eight
+days of samples, or nine for sleep, to buffer the earliest boundary. The Worker
+only writes the seven calendar days ending on the phone's run date. The result
+shows each Find action's sample count and each section's own written-day count.
+
+Stand hours count distinct local clock hours with a Stood sample. Resting heart
+rate and HRV average distinct samples per source-local day. The same instant
+with two different values leaves that metric's day untouched. Sleep uses the
+existing 18:00 cutoff and unions overlapping intervals within each stage.
+Different stages may overlap across sources. An omitted stage preserves its
+previous value, including when Health removes a stage from an earlier night.
+
+An empty result leaves stored fields intact and the Shortcut continues. If
+Shortcuts raises No Samples Found or a permission error, earlier uploads are
+already saved. Rerun with a specific section, or use the base or Sleep-only
+Shortcut. The picker names and units come from macOS ActionKit. Verify the
+menu, Health permissions, units, locale-specific numbers and earliest day on
+the iPhone. The Watch Shortcut leaves out VO₂ max while its ActionKit unit
+is unverified. Use HAE v2 Day with an explicit mL/kg/min unit, or upload
+`vo2_max` in mL/kg/min on its sampling date via standard JSON. HAE Apple
+Stand Hour summaries are skipped because the aggregate meaning is unverified.
 
 ## HTTP API
 

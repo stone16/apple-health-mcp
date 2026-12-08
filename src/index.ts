@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { fields, today, windowRows, write, type Env } from "./db";
+import { baseFields, watchFields, today, windowRows, write, type Env } from "./db";
 import { InputError, parseIngest } from "./ingest";
 import { handleMcp } from "./mcp";
 
@@ -115,7 +115,7 @@ async function protectedRoute(request: Request, url: URL, env: Env, ctx: Executi
     if (!/^\d{1,2}$/.test(raw) || days < 1 || days > 90) return error("invalid_days", 400);
     const rows = await windowRows(env.DB, today(env.TIMEZONE), days);
     if (url.pathname.endsWith(".json")) return Response.json({ days, rows });
-    const columns = ["date", ...fields, "updated_at"] as const;
+    const columns = ["date", ...baseFields, "updated_at", ...watchFields] as const;
     const cell = (value: unknown) => String(value ?? "").replace(/[&<>|\\`*_!\[\]~]/g, char => `&#${char.charCodeAt(0)};`).replace(/[\r\n]+/g, " ");
     const line = (values: unknown[]) => "| " + values.map(cell).join(" | ") + " |";
     return new Response(["| " + columns.join(" | ") + " |", line(columns.map(() => "---")),
