@@ -38,7 +38,7 @@ function sourceDay(value: unknown) {
 }
 
 const hour = 3600000;
-const sleepTags = new Set(["asleep", "core", "deep", "rem"]);
+const sleepTags = new Set(["asleep", "asleep unspecified", "unspecified", "core", "deep", "rem"]);
 const hae = {
   step_count: ["steps", { count: 1 }],
   walking_running_distance: ["distance_km", { km: 1, mi: 1.609344, m: 0.001 }],
@@ -86,9 +86,8 @@ export function parseIngest(input: unknown): { days: Day[]; warnings: string[] }
     if (!firstSegmentDay || date < firstSegmentDay) firstSegmentDay = date;
     const firstFullBoundary = boundary.getTime() - 6 * hour;
     const tag = typeof label === "string" ? label.trim().toLowerCase() : "";
-    const localNow = Date.now() + (end.wall - end.time);
-    if ((since && firstFullBoundary < since.wall) || localNow < firstFullBoundary + 24 * hour) incomplete.add(date);
-    if (tag === "in bed" || tag === "awake") return;
+    if (since && firstFullBoundary < since.wall) incomplete.add(date);
+    if (tag === "in bed" || tag === "inbed" || tag === "awake") return;
     if (!sleepTags.has(tag)) {
       warnings.add("unknown_sleep_stage");
       incomplete.add(date);

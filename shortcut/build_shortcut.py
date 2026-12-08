@@ -142,8 +142,11 @@ def build(with_sleep=False):
         WFJSONValues=dictionary(lines=text(output("lines", "Combined Text"))))
     add("getvalueforkey", "ok", WFInput=attachment(output("response", "Contents of URL")),
         WFDictionaryKey=text("ok"), WFGetDictionaryValueType="Value")
-    branch("result", 0, WFInput={"Type": "Variable", "Variable": attachment(output("ok", "Dictionary Value"))},
-           WFCondition=4, WFNumberValue=1)
+    ok_number = output("ok", "Dictionary Value")
+    ok_number["Aggrandizements"] = [{"Type": "WFCoercionVariableAggrandizement",
+                                   "CoercionItemClass": "WFNumberContentItem"}]
+    branch("result", 0, WFInput={"Type": "Variable", "Variable": attachment(ok_number)},
+           WFCondition=4, WFNumberValue="1")
     add("nothing")
     add("notification", WFNotificationActionBody="Sync complete.")
     branch("result", 1)

@@ -77,6 +77,32 @@ class ShortcutTests(unittest.TestCase):
                 if name in ("alert", "notification"):
                     self.assertNotIn("OutputUUID", repr(action))
 
+    def test_response_boolean_drives_the_result_branches(self):
+        for sleep in (False, True):
+            with self.subTest(sleep=sleep):
+                actions = plistlib.loads(plistlib.dumps(build(sleep)))["WFWorkflowActions"]
+                result = actions[-10:]
+                self.assertEqual([action["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.")
+                                  for action in result],
+                                 ["downloadurl", "getvalueforkey", "conditional", "nothing", "notification",
+                                  "conditional", "nothing", "alert", "conditional", "nothing"])
+                post, lookup, condition, _, success, otherwise, _, failure, end, _ = (
+                    action["WFWorkflowActionParameters"] for action in result
+                )
+                self.assertEqual(lookup["WFInput"]["Value"]["OutputUUID"], post["UUID"])
+                self.assertEqual(lookup["WFDictionaryKey"]["Value"]["string"], "ok")
+                test_value = condition["WFInput"]["Variable"]["Value"]
+                self.assertEqual(test_value["OutputUUID"], lookup["UUID"])
+                self.assertEqual(test_value["Aggrandizements"], [{"Type": "WFCoercionVariableAggrandizement",
+                                                                 "CoercionItemClass": "WFNumberContentItem"}])
+                self.assertEqual(condition["WFCondition"], 4)
+                self.assertEqual(condition["WFNumberValue"], "1")
+                for mode, branch in enumerate((condition, otherwise, end)):
+                    self.assertEqual(branch["GroupingIdentifier"], identifier("result"))
+                    self.assertEqual(branch["WFControlFlowMode"], mode)
+                self.assertEqual(success["WFNotificationActionBody"], "Sync complete.")
+                self.assertEqual(failure["WFAlertActionTitle"], "Sync failed")
+
 
 if __name__ == "__main__":
     unittest.main()

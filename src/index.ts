@@ -86,7 +86,7 @@ async function protectedRoute(request: Request, url: URL, env: Env, ctx: Executi
     const columns = ["date", ...fields, "updated_at"] as const;
     const cell = (value: unknown) => String(value ?? "").replace(/[&<>|\\`*_!\[\]~]/g, char => `&#${char.charCodeAt(0)};`).replace(/[\r\n]+/g, " ");
     const line = (values: unknown[]) => "| " + values.map(cell).join(" | ") + " |";
-    return new Response([line([...columns]), line(columns.map(() => "---")),
+    return new Response(["| " + columns.join(" | ") + " |", line(columns.map(() => "---")),
       ...rows.map(row => line(columns.map(column => row[column])))].join("\n") + "\n",
     { headers: { "Content-Type": "text/markdown; charset=utf-8", "X-Content-Type-Options": "nosniff" } });
   }

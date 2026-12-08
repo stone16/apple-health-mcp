@@ -110,10 +110,12 @@ distance (km, mi, m), active energy (kcal, kJ), weight (kg, lb), and both
 forms of [sleep data](https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/).
 Same-day repeated values collapse. Conflicting values reject the batch.
 For sleep segments, overlapping asleep intervals count once. Day assignment
-uses the local end time with an 18:00 boundary. The parser omits unknown-stage
-days, the first segmented day when there is no explicit window start, and
-detectable partial days. For historical exports, select complete end days.
-Awake and in-bed segments contribute no sleep time.
+uses the local end time with an 18:00 boundary. Upload after waking to record
+that day even before 18:00. A later upload can replace the same day’s total,
+so include the full available collection window each time. The parser skips
+days with unknown stages, days cut off at the start of the window, and the
+first segmented day when no window start is supplied. For historical exports,
+select complete end days. Awake and in-bed segments contribute no sleep time.
 
 ## Client compatibility
 

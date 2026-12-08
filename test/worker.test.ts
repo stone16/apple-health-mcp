@@ -81,6 +81,7 @@ it("reads the same Singapore calendar window in JSON and Markdown", async () => 
   expect(days).toBe(7);
   expect(rows.map(row => row.date)).toEqual(["2025-02-10", "2025-02-04"]);
   const md = await (await req("/api/latest.md", { headers: auth })).text();
+  expect(md.split("\n")[0]).toBe("| date | steps | distance_km | active_kcal | sleep_hours | weight_kg | sleep_raw | notes | updated_at |");
   expect(md).toContain("| 2025-02-10 | 56 |");
   expect(md).toContain("| 2025-02-04 | 34 |");
   expect(md).toContain("&#60;tag&#62;&#124;synthetic");
@@ -130,6 +131,39 @@ it("merges overlapping sleep and protects a previously complete window-edge day"
   expect(parseIngest({ data: { metrics: [{ name: "sleep_analysis", units: "hr", data: segments }] } }).days[0])
     .toMatchObject({ date: "2001-02-04", sleep_hours: 7 });
   expect(parseIngest(lines.slice(0, 3).join("\n") + "\n" + lines[3].replace("REM", "Unknown")).days).toEqual([]);
+});
+
+it("supports uncategorized sleep labels and preserves history when a stage is unknown", async () => {
+  const date = "2001-02-04";
+  const segments = [
+    { start: "2001-02-02 23:00:00 +0800", end: "2001-02-03 06:00:00 +0800", value: "Core" },
+    { start: "2001-02-03 23:00:00 +0800", end: "2001-02-04 06:00:00 +0800", value: "Unspecified" },
+    { start: "2001-02-03 22:00:00 +0800", end: "2001-02-04 07:00:00 +0800", value: "inBed" },
+  ];
+  const upload = () => ingest({ data: { metrics: [{ name: "sleep_analysis", units: "hr", data: segments }] } });
+  const sleep = () => bindings.DB.prepare("SELECT sleep_hours FROM daily_metrics WHERE date = ?").bind(date).first("sleep_hours");
+  expect(await (await upload()).json()).toEqual({ ok: true, written: 1, warnings: ["incomplete_sleep_day"] });
+  expect(await sleep()).toBe(7);
+  segments[2].value = "Unknown";
+  expect(await (await upload()).json()).toEqual({ ok: true, written: 0, warnings: ["unknown_sleep_stage", "incomplete_sleep_day"] });
+  expect(await sleep()).toBe(7);
+});
+
+it("writes after waking and updates the same day before 18:00 local time", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2025-02-10T08:00:00+08:00"));
+  const lines = [
+    "since|2025-02-09T18:00:00+08:00",
+    "sleep|2025-02-09T23:00:00+08:00|2025-02-10T07:00:00+08:00|Core|8:00:00",
+  ];
+  const upload = () => ingest({ lines: lines.join("\n") });
+  const sleep = () => bindings.DB.prepare("SELECT sleep_hours FROM daily_metrics WHERE date = ?").bind("2025-02-10").first("sleep_hours");
+  expect(await (await upload()).json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await sleep()).toBe(8);
+  vi.setSystemTime(new Date("2025-02-10T15:00:00+08:00"));
+  lines.push("sleep|2025-02-10T13:00:00+08:00|2025-02-10T14:00:00+08:00|Asleep Unspecified|1:00:00");
+  expect(await (await upload()).json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await sleep()).toBe(9);
 });
 
 it("only forwards a minimal event after a successful nonempty write", async () => {
