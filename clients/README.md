@@ -129,12 +129,12 @@ placeholders entered via **Settings → MCP servers** was untested.
 
 The CLI's remote `headers` field sent an unresolved `${HEALTH_MCP_TOKEN}` in
 the local test. Use a local stdio adapter and give it a single direct HTTPS
-`/mcp` URL you approve. Install the pinned upstream release with uv, then use
-absolute paths for Python, this checkout's launcher, and the installed
+`/mcp` URL you approve. Install the tested proxy and SDK versions with uv, then
+use absolute paths for Python, this checkout's launcher, and the installed
 `mcp-proxy` (find the executable directory with `uv tool dir --bin`).
 
 ```sh
-uv tool install 'mcp-proxy==0.15.2'
+uv tool install --with 'mcp==1.30.0' 'mcp-proxy==0.15.2'
 agy mcp add apple-health -- /absolute/path/to/python3 -I /absolute/path/to/apple-health-mcp/clients/antigravity/bridge.py /absolute/path/to/mcp-proxy https://health.example.com/mcp
 agy mcp list
 ```
@@ -143,10 +143,12 @@ The CLI stores `command` and `args` in `~/.gemini/config/mcp_config.json`.
 The workspace equivalent is `.agents/mcp_config.json`. The launcher validates
 the endpoint and token format, passes the credential only as the bridge
 process's `API_ACCESS_TOKEN`, leaves proxy variables out of that process, and
-suppresses its diagnostics. The upstream adapter verifies TLS and disables
-redirects. The launcher starts no listening service. Only run a launcher and
-config you have reviewed. If the host fails to pass the token into the stdio
-child, use a verified native client above.
+suppresses its diagnostics. The adapter verifies TLS. The pinned MCP SDK can
+follow method-preserving redirects on the same HTTPS origin. It blocks redirects
+to another origin or to HTTP. Use the exact Worker endpoint to avoid redirects.
+The launcher starts no listening service. Only run a launcher and config you
+have reviewed. If the host fails to pass the token into the stdio child, use a
+verified native client above.
 
 The bridge was exercised directly over local HTTPS with synthetic credentials.
 Antigravity CLI registration is separate from in-session tool execution.

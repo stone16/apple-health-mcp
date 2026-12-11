@@ -12,10 +12,10 @@ The button uses the root config for a single-tenant deployment. Cloudflare
 requires a public source repository. Confirm that your intended account uses
 Workers Free and review the resources before approving provisioning. The setup
 is expected to provision D1, write the new database ID into the root config,
-prompt for `API_TOKEN` and detect `npm run deploy`. That command preflights the provisioned database
-and migrates by binding name (`DB`). While the source is private, validation
-is limited to local migrations and dry-runs. Live provisioning and secret
-setup still need verification. [Cloudflare deployment button documentation](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
+prompt for `API_TOKEN` and detect `npm run deploy`. That command preflights the
+provisioned database and migrates by binding name (`DB`). While the source is
+private, validation is limited to local migrations and dry-runs. Live provisioning
+and secret setup still need verification. [Cloudflare deployment button documentation](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
 
 The separate [anonymous hosted Worker](HOSTED.md) is available for local testing.
 
