@@ -62,7 +62,10 @@ const standTags = new Map([
   ["stood", true], ["站立", true],
   ["idle", false], ["静止", false], ["靜止", false], ["静息", false], ["靜息", false], ["閒置", false],
 ]);
-const sleepTags = new Map([
+const namedStages = ["core", "deep", "rem"] as const;
+type AsleepTag = "asleep" | typeof namedStages[number];
+type SleepTag = AsleepTag | "awake" | "inbed";
+const sleepTags = new Map<string, SleepTag>([
   ["asleep", "asleep"], ["asleep unspecified", "asleep"], ["unspecified", "asleep"],
   ["睡眠时间", "asleep"], ["睡眠時間", "asleep"],
   ["core", "core"], ["asleep core", "core"], ["核心睡眠", "core"],
@@ -72,12 +75,14 @@ const sleepTags = new Map([
   ["in bed", "inbed"], ["inbed", "inbed"], ["卧床时间", "inbed"], ["床上時間", "inbed"], ["臥牀時間", "inbed"],
 ]);
 type Range = [number, number];
+type Stage = { range: Range; tag: SleepTag | ""; record: number };
 const sleepStages = {
   deep: "sleep_deep_hours",
   rem: "sleep_rem_hours",
   core: "sleep_core_hours",
   awake: "sleep_awake_hours",
 } as const;
+const sleepFields: readonly Field[] = ["sleep_hours", "sleep_raw", ...Object.values(sleepStages)];
 
 function unionHours(ranges: Range[]) {
   ranges.sort(([a], [b]) => a - b);
@@ -88,6 +93,31 @@ function unionHours(ranges: Range[]) {
     lastEnd = Math.max(lastEnd, end);
   }
   return total / hour;
+}
+
+function partitionMs(samples: Stage[]) {
+  const events: [time: number, tag: AsleepTag, delta: number][] = [];
+  for (const { range: [start, end], tag } of samples) {
+    if (tag === "" || tag === "awake" || tag === "inbed") continue;
+    events.push([start, tag, 1], [end, tag, -1]);
+  }
+  events.sort(([a], [b]) => a - b);
+  const active = { asleep: 0, core: 0, deep: 0, rem: 0 };
+  const ms = { core: 0, deep: 0, rem: 0, unspecified: 0, conflict: 0 };
+  let previous = events[0]?.[0] ?? 0;
+  for (const [time, tag, delta] of events) {
+    const elapsed = time - previous;
+    // Attribute [previous, time) before applying the event at its end.
+    if (elapsed > 0) {
+      const stages = namedStages.filter(stage => active[stage] > 0);
+      if (stages.length === 1) ms[stages[0]] += elapsed;
+      else if (stages.length > 1) ms.conflict += elapsed;
+      else if (active.asleep > 0) ms.unspecified += elapsed;
+    }
+    active[tag] += delta;
+    previous = time;
+  }
+  return ms;
 }
 
 const displayUnits: Partial<Record<Field, readonly string[]>> = {
@@ -211,7 +241,6 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
   const days = new Map<string, Day>();
   const seen = new Set<string>();
   const warnings = new Set<string>();
-  type Stage = { range: Range; tag: string; record: number };
   const sleep = new Map<string, { samples: Stage[]; invalidInterval: boolean }>();
   type RawField = "resting_hr" | "hrv_ms" | "stand_hours";
   type RawDay = {
@@ -340,22 +369,26 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     day.samples.push({ range: [start.time, end.time], tag, record });
   }
 
-  function setDerived(date: string, values: [Field, number | string | null][], records: number[]) {
+  function discardDirect(date: string, fields: readonly Field[], reason: DropReason) {
+    const day = days.get(date);
+    for (const field of fields) {
+      const group = direct.get(date + "|" + field);
+      if (group) for (const record of group.records) drop(record, reason);
+      if (day) delete day[field];
+    }
+  }
+
+  function setDerived(date: string, values: [Field, number | string | null][], records: number[],
+    relatedFields: readonly Field[] = values.map(([field]) => field)) {
     if (window) {
-      const conflicts = values.filter(([field, value]) => {
-        const existing = days.get(date)?.[field];
-        return direct.get(date + "|" + field)?.conflict || (existing !== undefined && existing !== value);
-      });
+      const day = days.get(date);
+      const conflict = relatedFields.some(field => direct.get(date + "|" + field)?.conflict)
+        || values.some(([field, value]) => day?.[field] !== undefined && day[field] !== value);
       const invalidTotal = values.some(([field, value]) => field === "sleep_hours" && Number(value) > 24);
-      if (conflicts.length || invalidTotal) {
-        const reason = conflicts.length ? "conflicting_watch_samples" : "invalid_value";
+      if (conflict || invalidTotal) {
+        const reason = conflict ? "conflicting_watch_samples" : "invalid_value";
         for (const record of records) drop(record, reason);
-        for (const [field] of conflicts) {
-          const group = direct.get(date + "|" + field);
-          if (group) for (const record of group.records) drop(record, reason);
-          const day = days.get(date);
-          if (day) delete day[field];
-        }
+        discardDirect(date, relatedFields, reason);
         warnings.add(reason);
         return;
       }
@@ -478,31 +511,30 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
   const firstSleepDay = [...sleep.keys()].sort()[0];
   let incompleteSleep = false;
   for (const [date, { samples, invalidInterval }] of sleep) {
+    const sleepSamples = samples.filter(({ tag }) => tag !== "inbed");
     const unknown = samples.some(sample => !sample.tag);
     const edge = since ? Date.parse(date + "T00:00:00Z") - 6 * hour < since.wall : !window && date === firstSleepDay;
     if (unknown || edge || invalidInterval) {
       if (unknown) warnings.add("unknown_sleep_stage");
       if (unknown || edge) incompleteSleep = true;
-      for (const { tag, record } of samples) {
-        if (tag !== "inbed") {
-          if (!tag) drop(record, "unknown_sleep_stage");
-          else if (invalidInterval) drop(record, "invalid_value");
-          else drop(record, unknown ? "unknown_sleep_stage" : "incomplete_sleep_day");
-        }
-      }
+      const reason = invalidInterval ? "invalid_value" : unknown ? "unknown_sleep_stage" : "incomplete_sleep_day";
+      for (const { tag, record } of sleepSamples) drop(record, tag ? reason : "unknown_sleep_stage");
+      if (window && (invalidInterval || sleepSamples.length)) discardDirect(date, sleepFields, reason);
       continue;
     }
-    const asleep = samples.filter(({ tag }) => tag !== "inbed" && tag !== "awake").map(({ range }) => range);
+    const ms = partitionMs(sleepSamples);
+    const total = ms.core + ms.deep + ms.rem + ms.unspecified + ms.conflict;
     const values: [Field, number | string][] = [];
-    if (asleep.length) {
+    if (total > 0) {
       if (!window && days.get(date)?.sleep_hours !== undefined) return invalid();
-      values.push(["sleep_hours", unionHours(asleep)], ["sleep_raw", JSON.stringify({ method: "interval_union" })]);
+      values.push(["sleep_hours", total / hour], ["sleep_raw", JSON.stringify({
+        method: "stage_partition", unspecified_ms: ms.unspecified, conflict_ms: ms.conflict,
+      })]);
+      for (const stage of namedStages) values.push([sleepStages[stage], ms[stage] / hour]);
     }
-    for (const [tag, field] of Object.entries(sleepStages)) {
-      const ranges = samples.filter(sample => sample.tag === tag).map(({ range }) => range);
-      if (ranges.length) values.push([field, unionHours(ranges)]);
-    }
-    setDerived(date, values, samples.filter(sample => sample.tag !== "inbed").map(sample => sample.record));
+    const awake = sleepSamples.filter(({ tag }) => tag === "awake").map(({ range }) => range);
+    if (awake.length) values.push([sleepStages.awake, unionHours(awake)]);
+    if (values.length) setDerived(date, values, sleepSamples.map(({ record }) => record), sleepFields);
   }
   if (incompleteSleep) warnings.add("incomplete_sleep_day");
   for (const [field, byDay] of rawByField) {

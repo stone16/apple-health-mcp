@@ -128,12 +128,22 @@ formats and status codes.
 Stand hours count distinct local clock hours with a Stood sample. Resting heart
 rate and HRV average distinct samples per source-local day. The same instant
 with two different values leaves that metric's day untouched. Sleep uses the
-existing 18:00 local cutoff and unions intervals using the actual elapsed time
-between offset-bearing timestamps. English and Simplified, Taiwan and Hong Kong
-Traditional Chinese stage and stand labels are supported. An unknown sleep label
-suppresses interval-derived sleep fields for that day and preserves other metrics.
-Different stages may overlap across sources. An omitted stage preserves its
-previous value, including when Health removes a stage from an earlier night.
+existing 18:00 local cutoff. English and Simplified, Taiwan and Hong Kong
+Traditional Chinese stage and stand labels are supported.
+
+For text lines, Watch columns and HAE sleep segments, the Worker counts each
+asleep millisecond once using offset-bearing timestamps. Repeated samples of the
+same stage count once. A millisecond with one named stage (Core, Deep or REM)
+belongs to that stage, even if an unspecified sample also covers it. Time with
+multiple named stages goes into `conflict_ms`. Time with only unspecified
+samples goes into `unspecified_ms`. Both are integer millisecond counts stored
+in `sleep_raw` with `method: "stage_partition"`. The three stages and the two
+residuals add up to total asleep time at millisecond precision.
+
+A complete interval day with asleep time replaces the total, all three named
+stages and `sleep_raw` together. Zero means the upload contains no time that
+can be assigned to that stage. Stage averages include these zeros. Awake time
+is unioned separately when present. In-bed time contributes to neither total.
 
 HealthKit errors such as a locked health database, a system **No Samples Found**
 dialog when a metric has no visible source, and DNS, TLS or timeout errors
@@ -172,9 +182,11 @@ year-first slash dates (`2026/12/8`), Chinese year/month/day with 24-hour time
 (`Dec 8, 2026 at 10:37 AM`). Sleep intervals still require offset timestamps.
 In a `watch_window` upload, one unusable raw heart-rate or HRV sample suppresses
 that metric on its identified day. An invalid sleep interval with a usable end
-timestamp suppresses that day's interval-derived sleep fields and stages. Other
-metrics and days can still update. Without a Watch window, either error rejects
-the line upload.
+timestamp, an unknown stage, or an incomplete collection window suppresses
+that day's sleep group. When direct Watch fields agree with the interval
+values, they can be sent together. If they conflict, the Worker skips the day's
+sleep fields as a group. Other metrics and days can still update. Without a
+Watch window, a malformed raw sample or sleep interval rejects the line upload.
 
 For decimal line fields whose range includes 1000, `1,234` and `1.234` are
 ambiguous. Use `1234`, a clearly grouped decimal such as `1,234.50` or
@@ -200,13 +212,17 @@ the Authorization header on a trusted device. The server accepts steps,
 distance (km, mi, m), active energy (kcal, kJ), weight (kg, lb), and both
 forms of [sleep data](https://help.healthyapps.dev/en/health-auto-export/export-format/health-metrics/).
 Same-day repeated values collapse. Conflicting values reject the batch.
-For sleep segments, overlapping asleep intervals count once. Day assignment
-uses the local end time with an 18:00 boundary. Upload after waking to record
-that day even before 18:00. A later upload can replace the same day’s total,
-so include the full available collection window each time. The parser skips
-days with unknown stages, days cut off at the start of the window, and the
-first segmented day when no window start is supplied. For historical exports,
-select complete end days. Awake and in-bed segments contribute no sleep time.
+Sleep segments use the local end time with an 18:00 boundary. Upload after
+waking to record that day even before 18:00, and include the full available
+collection window each time. The parser skips interval-derived values for days
+with unknown stages, days cut off at the start of the window, and the first
+segmented day when no window start is supplied. For historical exports, select
+complete end days.
+
+HAE daily sleep summaries and standard daily JSON keep their sparse update
+behavior. A supplied zero writes zero, and omitted or null values preserve the
+stored fields. The interval breakdown describes the upload that wrote it.
+Later direct updates can change sleep fields while preserving that breakdown.
 
 ### Sync receipts
 

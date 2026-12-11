@@ -469,7 +469,7 @@ it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and 
   expect((await get())[2].hrv_ms).toBe(1.125);
 });
 
-it("unions each sleep stage independently and preserves totals, omitted stages and the window edge", async () => {
+it("partitions overlapping sleep and preserves the window edge", async () => {
   await ingest([{ date: sample, sleep_hours: 8, sleep_deep_hours: 2 }, { date: "2001-02-04", sleep_deep_hours: 2 }]);
   const lines = [
     "since|2001-02-02T23:00:00+08:00",
@@ -485,9 +485,10 @@ it("unions each sleep stage independently and preserves totals, omitted stages a
   const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
   expect(results).toEqual([
     expect.objectContaining({ date: sample, sleep_hours: 8, sleep_deep_hours: 2 }),
-    expect.objectContaining({ date: "2001-02-04", sleep_hours: 7, sleep_deep_hours: 2,
-      sleep_core_hours: 5, sleep_rem_hours: 3, sleep_awake_hours: 2, sleep_raw: '{"method":"interval_union"}' }),
-    expect.objectContaining({ date: "2001-02-05", sleep_hours: 0.5, sleep_deep_hours: 0.5, sleep_rem_hours: null }),
+    expect.objectContaining({ date: "2001-02-04", sleep_hours: 7, sleep_deep_hours: 0,
+      sleep_core_hours: 4, sleep_rem_hours: 2, sleep_awake_hours: 2,
+      sleep_raw: '{"method":"stage_partition","unspecified_ms":0,"conflict_ms":3600000}' }),
+    expect.objectContaining({ date: "2001-02-05", sleep_hours: 0.5, sleep_deep_hours: 0.5, sleep_rem_hours: 0 }),
   ]);
 });
 
@@ -497,12 +498,13 @@ it("writes sleep from the buffered first Watch night and only an observed awake 
     "sleep|2001-02-02T05:00:00.000+08:00|2001-02-02T06:00:00.000+08:00|Deep|",
     "sleep|2001-02-02T23:00:00.000+08:00|2001-02-03T05:00:00.000+08:00|Core|",
     "sleep|2001-02-04T05:00:00.000+08:00|2001-02-04T05:30:00.000+08:00|Awake|",
+    "sleep|2001-02-05T00:00:00.000+08:00|2001-02-05T05:30:00.000+08:00|InBed|",
     "sleep|2001-02-09T18:00:00.000+08:00|2001-02-09T19:00:00.000+08:00|REM|",
   ].join("\n");
   expect(await (await ingest({ lines })).json()).toEqual({ ok: true, written: 2, warnings: [] });
   const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
   expect(results).toEqual([
-    expect.objectContaining({ date: sample, sleep_hours: 6, sleep_core_hours: 6, sleep_deep_hours: null }),
+    expect.objectContaining({ date: sample, sleep_hours: 6, sleep_core_hours: 6, sleep_deep_hours: 0 }),
     expect.objectContaining({ date: "2001-02-04", sleep_hours: null, sleep_raw: null, sleep_awake_hours: 0.5 }),
   ]);
 });
@@ -551,10 +553,13 @@ it("runs eight localized Watch segments through isolated workerd at a shared UTC
   const business = async () => (await db.prepare("SELECT * FROM daily_metrics WHERE date != ? ORDER BY date").bind(date).all()).results;
   const baseline = await business();
   expect(await db.prepare("SELECT date FROM daily_metrics WHERE notes = ?").bind(marker).first()).toBeNull();
-  const upload = (segment: string, ...lines: string[]) => ingest(
-    { lines: [`watch_window|${date}`, ...lines].join("\n") },
-    { ...auth, "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": segment },
-  );
+  const upload = (segment: string, ...lines: string[]) => {
+    const headers = { ...auth, "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": segment };
+    if (segment !== "sleep") return ingest({ lines: [`watch_window|${date}`, ...lines].join("\n") }, headers);
+    const entries = lines.map(line => line.split("|"));
+    return ingest(columnBody("sleep", entries.map(([, start]) => start), entries.map(([, , , label]) => label),
+      entries.map(([, , end]) => end), date), headers);
+  };
   const get = async () => {
     const reply = await packet(await rpc("tools/call", { name: "get_daily_metrics", arguments: { date } }));
     expect(reply.result.isError).not.toBe(true);
@@ -563,7 +568,7 @@ it("runs eight localized Watch segments through isolated workerd at a shared UTC
   expect(await get()).toBeNull();
   const stand = (hour: string, label: string) => `stand|${date}T${hour}:00:00+08:00|${label}`;
   const sleep = (start: string, end: string, label: string, startOffset = "+08:00", endOffset = "+08:00") =>
-    `sleep|${date}T${start}:00${startOffset}|${date}T${end}:00${endOffset}|${label}|ignored duration`;
+    `sleep|${date}T${start}:00.000${startOffset}|${date}T${end}:00.000${endOffset}|${label}|ignored duration`;
   const segments = [
     ["base", `steps|${date}|8.123`, `distance_km|${date}|0,123`, `notes|${date}|${marker}`],
     ["active_kcal", `active_kcal|${date}|1.234,56 千卡`],
@@ -572,7 +577,7 @@ it("runs eight localized Watch segments through isolated workerd at a shared UTC
     ["hrv", `hrv_ms_sample|${date}T01:00:00+08:00|0.125000 毫秒`],
     ["stand", stand("06", "站立"), stand("07", "Stood"), stand("08", "静息"), stand("09", "閒置"), stand("10", "静止")],
     ["sleep", sleep("00:00", "01:00", "臥牀時間"), sleep("01:00", "02:00", "深層睡眠"),
-      sleep("02:00", "03:00", "核心睡眠"), sleep("03:00", "04:00", "快速動眼期"),
+      sleep("01:30", "03:00", "核心睡眠"), sleep("03:00", "04:00", "快速動眼期"),
       sleep("04:00", "05:00", "清醒時間"), sleep("07:00", "08:00", "Asleep"),
       sleep("08:00", "10:00", "睡眠时间", "+08:00", "+09:00")],
     ["weight_kg", `weight_kg|${date}|68.125`],
@@ -588,9 +593,17 @@ it("runs eight localized Watch segments through isolated workerd at a shared UTC
   }
   const expected = { date, steps: 8123, distance_km: 0.123,
     active_kcal: 1234.56, exercise_min: 20, resting_hr: 57, hrv_ms: 0.125, stand_hours: 2,
-    sleep_hours: 5, sleep_deep_hours: 1, sleep_rem_hours: 1, sleep_core_hours: 1, sleep_awake_hours: 1,
-    weight_kg: 68.125, sleep_raw: "{\"method\":\"interval_union\"}", vo2_max: null, notes: marker,
+    sleep_hours: 5, sleep_deep_hours: 0.5, sleep_rem_hours: 1, sleep_core_hours: 1, sleep_awake_hours: 1,
+    weight_kg: 68.125, sleep_raw: '{"method":"stage_partition","unspecified_ms":7200000,"conflict_ms":1800000}',
+    vo2_max: null, notes: marker,
     updated_at: "2099-01-07T10:00:00.000Z" };
+  expect(await get()).toEqual(expected);
+  vi.setSystemTime(new Date("2099-01-07T11:00:00Z"));
+  const sleepReplay = await upload("sleep", ...segments[6].slice(1).reverse());
+  expect(await sleepReplay.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  const sleepReceipt = await attempt(sleepReplay);
+  expect(sleepReceipt).toMatchObject({ parsed: 1, written: 0, dropped: 0, received_at: "2099-01-07T11:00:00.000Z" });
+  ids.push(sleepReceipt.id);
   expect(await get()).toEqual(expected);
   const empty = await upload("weight_kg");
   expect(await attempt(empty)).toMatchObject({ received: 0, parsed: 0, written: 0, dropped: 0 });
@@ -705,6 +718,7 @@ it("hides expired receipts at read time and prunes to the newest hard limit", as
 
 it.each([
   ["en", ["Asleep Unspecified", "Asleep Core", "Asleep Deep", "Asleep REM", "Awake", "InBed"]],
+  ["en short", ["Unspecified", "Core", "Deep", "REM", "Awake", "In Bed"]],
   ["CN", ["睡眠时间", "核心睡眠", "深度睡眠", "快速动眼睡眠", "清醒时间", "卧床时间"]],
   ["TW", ["睡眠時間", "核心睡眠", "深睡", "快速動眼期", "清醒", "床上時間"]],
   ["HK", ["睡眠時間", "核心睡眠", "深層睡眠", "快速眼動期", "清醒時間", "臥牀時間"]],
@@ -857,12 +871,168 @@ it("rejects ambiguous group-sized decimals and keeps unambiguous text and JSON n
   expect(await get()).toMatchObject({ active_kcal: 1.234 });
 });
 
-const columnBody = (kind: "hrv" | "stand" | "sleep", start: string[], value: string[], end?: string[]) => ({
-  lines: `watch_window|2001-02-09\nwatch_columns_v1|${kind}`,
+const columnBody = (kind: "hrv" | "stand" | "sleep", start: string[], value: string[], end?: string[], window = "2001-02-09") => ({
+  lines: `watch_window|${window}\nwatch_columns_v1|${kind}`,
   count: start.length,
   start: start.join("\n"),
   value: value.join("\n"),
   ...(end && { end: end.join("\n") }),
+});
+
+it.each(["text", "columns", "HAE"] as const)("partitions cross-source sleep over %s and replaces old stages", async route => {
+  const date = "2001-02-04";
+  const segment = (from: string, to: string, value: string) => {
+    const at = (clock: string) => `${clock >= "18:00" ? sample : date}T${clock}:00.000+08:00`;
+    return { startDate: at(from), endDate: at(to), value };
+  };
+  const core = segment("23:00", "03:00", "Core");
+  const deep = segment("03:00", "04:00", "Deep");
+  const rem = segment("04:00", "06:00", "REM");
+  const episodes = [
+    { entries: [core, deep, rem, segment("23:00", "01:00", "Deep"),
+      segment("01:00", "06:00", "Core")], hours: [7, 2, 0, 0, 0, 5] },
+    { entries: [core, deep, rem, core], hours: [7, 4, 1, 2, 0, 0] },
+    { entries: [core, deep, segment("04:30", "06:00", "REM"), segment("02:30", "03:30", "Asleep Core"),
+      segment("04:00", "05:00", "Core")], hours: [7, 4.5, 0.5, 1, 0, 1] },
+    { entries: [core, segment("23:00", "03:00", "Deep")], hours: [4, 0, 0, 0, 0, 4] },
+    { entries: [segment("23:00", "06:00", "Asleep Unspecified")], hours: [7, 0, 0, 0, 7, 0] },
+    { entries: [core, segment("23:00", "06:00", "睡眠時間")], hours: [7, 4, 0, 0, 3, 0] },
+  ];
+  const upload = (entries: typeof episodes[number]["entries"]) => {
+    if (route === "columns") return ingest(columnBody("sleep", entries.map(entry => entry.startDate),
+      entries.map(entry => entry.value), entries.map(entry => entry.endDate), date));
+    const data = [{ startDate: "2001-02-02T23:00:00.000+08:00", endDate: "2001-02-03T01:00:00.000+08:00",
+      value: "Core" }, ...entries];
+    if (route === "HAE") return ingest({ data: { metrics: [{ name: "sleep_analysis", units: "hr", data }] } });
+    return req("/ingest", { method: "POST", headers: { ...auth, "Content-Type": "text/plain" },
+      body: data.map(({ startDate, endDate, value }) => `sleep|${startDate}|${endDate}|${value}|`).join("\n") });
+  };
+  const get = () => bindings.DB.prepare("SELECT * FROM daily_metrics WHERE date = ?").bind(date).first();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  for (const { entries, hours: [total, coreHours, deepHours, remHours, unspecified, conflict] } of episodes) {
+    vi.setSystemTime(new Date("2001-02-05T00:00:00Z"));
+    await ingest({ date, sleep_hours: 6, sleep_core_hours: 5, sleep_deep_hours: 3, sleep_rem_hours: 2,
+      sleep_raw: '{"method":"interval_union"}', sleep_awake_hours: 2, steps: 13 });
+    const response = await upload(entries);
+    const edge = Number(route !== "columns");
+    const expected = { ok: true, written: 1, warnings: edge ? ["incomplete_sleep_day"] : [] };
+    expect(await response.json()).toEqual(expected);
+    expect(await attempt(response)).toMatchObject({ received: entries.length + edge, parsed: 1, written: 1, dropped: edge });
+    const row = await get();
+    expect(row).toMatchObject({ date, steps: 13, sleep_hours: total, sleep_core_hours: coreHours,
+      sleep_deep_hours: deepHours, sleep_rem_hours: remHours, sleep_awake_hours: 2,
+      sleep_raw: JSON.stringify({ method: "stage_partition", unspecified_ms: unspecified * 3600000,
+        conflict_ms: conflict * 3600000 }) });
+    vi.setSystemTime(new Date("2001-02-05T01:00:00Z"));
+    const replay = await upload([...entries].reverse());
+    expect(await replay.json()).toEqual(expected);
+    expect(await attempt(replay)).toMatchObject({ parsed: 1, written: 0, dropped: edge });
+    expect(await get()).toEqual(row);
+  }
+});
+
+it("partitions integer milliseconds across the fall-back hour and keeps awake independently unioned", async () => {
+  const date = "2001-10-28";
+  const entries = [
+    ["2001-10-27T23:59:59.999-04:00", "2001-10-28T01:30:00.002-04:00", "Core"],
+    ["2001-10-28T01:30:00.001-04:00", "2001-10-28T01:30:00.003-05:00", "Deep"],
+    ["2001-10-28T01:30:00.002-05:00", "2001-10-28T01:30:00.005-05:00", "REM"],
+    ["2001-10-28T01:30:00.005-05:00", "2001-10-28T01:30:00.007-05:00", "Asleep"],
+    ["2001-10-28T01:30:00.001-04:00", "2001-10-28T01:30:00.002-05:00", "Awake"],
+    ["2001-10-28T01:30:00.000-05:00", "2001-10-28T01:30:00.004-05:00", "清醒"],
+    ["2001-10-27T22:59:59.999-04:00", "2001-10-28T02:30:00.000-05:00", "In Bed"],
+  ];
+  const response = await ingest(columnBody("sleep", entries.map(([start]) => start), entries.map(([, , label]) => label),
+    entries.map(([, end]) => end), date));
+  expect(await response.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await attempt(response)).toMatchObject({ received: 7, written: 1, dropped: 0 });
+  const row = await bindings.DB.prepare("SELECT * FROM daily_metrics").first();
+  const [total, core, deep, rem, awake] = ["sleep_hours", "sleep_core_hours", "sleep_deep_hours",
+    "sleep_rem_hours", "sleep_awake_hours"].map(field => Math.round(Number(row?.[field]) * 3600000));
+  expect([row?.date, total, core, deep, rem, awake]).toEqual([date, 9000008, 5400002, 3600000, 2, 3600003]);
+  const raw = JSON.parse(String(row?.sleep_raw));
+  expect(raw).toEqual({ method: "stage_partition", unspecified_ms: 2, conflict_ms: 2 });
+  expect(core + deep + rem + raw.unspecified_ms + raw.conflict_ms).toBe(total);
+});
+
+it("rejects a Watch sleep group atomically in either input order and accepts matching direct fields", async () => {
+  const prior = "2001-02-02";
+  const old = { date: sample, sleep_hours: 6, sleep_core_hours: 4, sleep_deep_hours: 3, sleep_rem_hours: 2,
+    sleep_awake_hours: 0.5, sleep_raw: '{"method":"interval_union"}' };
+  const core = `sleep|${sample}T01:00:00Z|${sample}T02:00:00Z|Core|`;
+  const directTotal = `sleep_hours|${sample}|1`;
+  const directCore = `sleep_core_hours|${sample}|1`;
+  const raw = '{"method":"stage_partition","unspecified_ms":0,"conflict_ms":0}';
+  const directRaw = `sleep_raw|${sample}|${raw}`;
+  const cases = [
+    { lines: [core, directTotal, `sleep_core_hours|${sample}|9`], reason: "conflicting_watch_samples" },
+    { lines: [core, directTotal, directCore, `sleep_deep_hours|${sample}|9`], reason: "conflicting_watch_samples" },
+    { lines: [core, `sleep|${sample}T02:00:00Z|${sample}T04:00:00Z|Awake|`,
+      directTotal, directCore, directRaw, `sleep_awake_hours|${sample}|1`], reason: "conflicting_watch_samples" },
+    { lines: [core, directTotal, directCore, `sleep_core_hours|${sample}|9`, directRaw], reason: "conflicting_watch_samples" },
+    { lines: [core, `sleep|${sample}T03:00:00Z|${sample}T03:00:00Z|Deep|`,
+      directTotal, directCore, directRaw], reason: "invalid_value" },
+    { lines: [`sleep|${prior}T06:00:00+12:00|${sample}T02:00:00+12:00|Core|`,
+      `sleep|${prior}T06:00:00-12:00|${sample}T02:00:00-12:00|REM|`,
+      `sleep_core_hours|${sample}|20`], reason: "invalid_value" },
+    { lines: [core, `sleep|${sample}T03:00:00Z|${sample}T04:00:00Z|Mystery|`, directTotal, directCore, directRaw],
+      reason: "unknown_sleep_stage" },
+    { lines: [core, directTotal, directCore, `sleep_deep_hours|${sample}|0`, directRaw], reason: null },
+  ];
+  for (const { lines, reason } of cases) {
+    for (const ordered of [lines, [...lines].reverse()]) {
+      await bindings.DB.exec("DELETE FROM daily_metrics");
+      await ingest(old);
+      const response = await ingest({ lines: [`watch_window|${sample}`, ...ordered,
+        `sleep|${prior}T01:00:00Z|${prior}T03:00:00Z|REM|`, `steps|${sample}|12`].join("\n") });
+      const warnings = reason === "unknown_sleep_stage" ? [reason, "incomplete_sleep_day"] : reason ? [reason] : [];
+      expect(await response.json()).toEqual({ ok: true, written: 2, warnings });
+      expect(await attempt(response)).toMatchObject({ received: lines.length + 2, parsed: 2, written: 2,
+        dropped: reason ? lines.length : 0, drop_reasons: reason ? { [reason]: lines.length } : {} });
+      const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+      const sleep = reason ? old : { ...old, sleep_hours: 1, sleep_core_hours: 1, sleep_deep_hours: 0,
+        sleep_rem_hours: 0, sleep_raw: raw };
+      expect(results).toEqual([expect.objectContaining({ date: prior, sleep_hours: 2, sleep_rem_hours: 2 }),
+        expect.objectContaining({ ...sleep, steps: 12 })]);
+    }
+  }
+});
+
+it("keeps explicit sleep patches sparse and rejects qualifying mixed totals on strict routes", async () => {
+  const date = "2001-02-04";
+  const haeBody = (data: Record<string, unknown>[]) => ({
+    data: { metrics: [{ name: "sleep_analysis", units: "hr", data }] },
+  });
+  await ingest({ date, sleep_hours: 6, sleep_core_hours: 4, sleep_deep_hours: 3, sleep_rem_hours: 2,
+    sleep_raw: '{"method":"interval_union"}' });
+  const upload = await ingest(haeBody([{ date, totalSleep: 0, core: null, rem: 0 }]));
+  expect(await upload.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  const get = () => bindings.DB.prepare("SELECT * FROM daily_metrics").first();
+  expect(await get()).toMatchObject({ sleep_hours: 0, sleep_core_hours: 4, sleep_deep_hours: 3, sleep_rem_hours: 0,
+    sleep_raw: '{"rem":0}' });
+  const patch = await ingest({ date, sleep_hours: null, sleep_deep_hours: 0, sleep_rem_hours: null });
+  expect(await patch.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  const row = await get();
+  expect(row).toMatchObject({ sleep_hours: 0, sleep_core_hours: 4, sleep_deep_hours: 0, sleep_rem_hours: 0,
+    sleep_raw: '{"rem":0}' });
+
+  const edge = { startDate: `${sample}T01:00:00Z`, endDate: `${sample}T02:00:00Z`, value: "Core" };
+  const core = { startDate: `${date}T01:00:00Z`, endDate: `${date}T02:00:00Z`, value: "Core" };
+  const hae = await ingest(haeBody([edge, { date, totalSleep: 1 }, core]));
+  const legacy = await ingest({ lines: [
+    `sleep|${edge.startDate}|${edge.endDate}|Core|`, `sleep_hours|${date}|1`,
+    `sleep|${core.startDate}|${core.endDate}|Core|`, `steps|${date}|14`,
+  ].join("\n") });
+  expect([hae.status, legacy.status]).toEqual([400, 400]);
+  expect(await attempt(hae)).toMatchObject({ written: 0, dropped: 3 });
+  expect(await attempt(legacy)).toMatchObject({ written: 0, dropped: 4 });
+  expect(await get()).toEqual(row);
+
+  const separateDays = await ingest(haeBody([{ date: sample, totalSleep: 1 }, edge, core]));
+  expect(await separateDays.json()).toEqual({ ok: true, written: 2, warnings: ["incomplete_sleep_day"] });
+  const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+  expect(results).toEqual([expect.objectContaining({ date: sample, sleep_hours: 1, sleep_core_hours: null }),
+    expect.objectContaining({ date, sleep_hours: 1, sleep_core_hours: 1, sleep_deep_hours: 0, sleep_rem_hours: 0 })]);
 });
 
 it.each([
