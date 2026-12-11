@@ -99,6 +99,56 @@ it("keeps same-day metrics, receipt IDs, segments and both MCP transports scoped
   expect(await (await request("/api/latest.json", {}, b)).json()).toMatchObject({ rows: [{ steps: 882, weight_kg: null }] });
 });
 
+it("preserves partitioned sleep across Watch formats without storing text or crossing tenants", async () => {
+  const [a, b] = await Promise.all([token(), token()]);
+  const day = shift(date(), -1);
+  const stamp = (hour: string) => `${day}T${hour}:00:00.000Z`;
+  const headers = { "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": "sleep" };
+  const decoy = "synthetic-sleeper@example.test";
+  const aOld = { date: day, sleep_hours: 8, sleep_core_hours: 4, sleep_deep_hours: 2, sleep_rem_hours: 2 };
+  expect(await (await post(a, aOld)).json()).toMatchObject({ actual_written: 1 });
+  const columns = { lines: `watch_window|${day}\nwatch_columns_v1|sleep`, count: 5,
+    start: ["00", "01", "03", "06", "02"].map(stamp).join("\n"),
+    end: ["06", "04", "05", "07", "03"].map(stamp).join("\n"), value: "Asleep\nCore\nDeep\nAwake\nCore" };
+  const aWrite = await post(a, columns, headers);
+  expect(aWrite.status).toBe(200);
+  expect(await aWrite.json()).toMatchObject({ ok: true, written: 1, actual_written: 1 });
+  const lines = { lines: [`watch_window|${day}`, `sleep|${stamp("01")}|${stamp("03")}|REM|`,
+    `sleep_raw|${day}|{"method":"interval_union","name":"${decoy}"}`,
+    `notes|${day}|${decoy}`, `steps|${day}|56`].join("\n") };
+  const bWrite = await post(b, lines, headers);
+  expect(bWrite.status).toBe(200);
+  expect(await bWrite.json()).toEqual({ ok: true, written: 1, actual_written: 1, warnings: ["text_fields_discarded"] });
+  const strict = await request("/ingest", { method: "POST", headers: { "Content-Type": "text/plain", ...headers },
+    body: lines.lines.replace(`watch_window|${day}`, `since|${shift(day, -1)}T00:00:00Z`) }, b);
+  expect(strict.status).toBe(200);
+  expect(await strict.json()).toEqual({ ok: true, written: 1, actual_written: 0, warnings: ["text_fields_discarded"] });
+  expect(await (await post(a, columns, headers)).json()).toEqual({ ok: true, written: 1, actual_written: 0, warnings: [] });
+
+  const aSleep = { date: day, sleep_hours: 6, sleep_core_hours: 2, sleep_deep_hours: 1, sleep_rem_hours: 0, sleep_awake_hours: 1 };
+  const bSleep = { date: day, sleep_hours: 2, sleep_core_hours: 0, sleep_deep_hours: 0, sleep_rem_hours: 2, steps: 56 };
+  const responses: unknown[] = [];
+  for (const [bearer, own, other, expected] of [
+    [a, aWrite, bWrite, aSleep], [b, bWrite, aWrite, bSleep],
+  ] as const) {
+    const latest = await (await request("/api/latest.json", {}, bearer)).json<{ rows: unknown[] }>();
+    expect(latest.rows).toEqual([expect.objectContaining({ ...expected, sleep_raw: null, notes: null })]);
+    const mcp = await packet(await rpc(bearer, "tools/call", { name: "get_daily_metrics", arguments: { date: day } }));
+    expect(JSON.parse(mcp.result.content[0].text)).toEqual(latest.rows[0]);
+    const receipt = async (write: Response) => (await request("/api/sync-status?id=" + write.headers.get("X-Sync-Receipt-Id")
+      + "&segment=sleep", {}, bearer)).json<{ attempts: unknown[] }>();
+    const ownReceipt = await receipt(own);
+    expect(ownReceipt.attempts).toEqual([expect.objectContaining({ parsed: 1, written: 1, error_code: null,
+      ...(bearer === a ? { received: 5, dropped: 0, drop_reasons: {} }
+        : { received: 4, dropped: 2, drop_reasons: { text_fields_discarded: 2 } }) })]);
+    expect((await receipt(other)).attempts).toEqual([]);
+    responses.push(latest, mcp, ownReceipt, await (await request("/api/latest.md", {}, bearer)).text());
+  }
+  const stored = await Promise.all(["daily_metrics", "sync_receipts"].map(async table =>
+    (await db.prepare(`SELECT * FROM ${table}`).all()).results));
+  expect(JSON.stringify({ stored, responses })).not.toMatch(/synthetic-sleeper@example\.test|stage_partition|interval_union/);
+});
+
 it("atomically revokes, cascades and rejects an upload authenticated before deletion", async () => {
   const a = await token();
   const b = await token();
@@ -228,7 +278,8 @@ it("preserves old Watch lines and new Watch columns without storing or echoing m
     const failure = await post(a, { ...columns, start: decoy });
     expect(failure.status).toBe(200);
     expect(await failure.json()).toMatchObject({ ok: false, error: "invalid_payload" });
-    const metadata = await post(a, { date: date(), steps: 52, notes: decoy, sleep_raw: decoy, name: decoy, email: decoy }, {
+    const metadata = await post(a, { date: date(), steps: 52, notes: decoy.repeat(50),
+      sleep_raw: { method: "stage_partition", name: decoy }, name: decoy, email: decoy }, {
       "X-Sync-Source": decoy, "X-Sync-Segment": decoy, "CF-Connecting-IP": "192.0.2.1",
     });
     expect(await metadata.json()).toMatchObject({ warnings: ["text_fields_discarded"] });

@@ -56,9 +56,17 @@ unset hosted_bearer
 
 Hosted uses the existing ingest payloads, REST JSON and Markdown, receipt lookup
 by ID and segment, and modern and legacy MCP handshakes with the four health
-tools. Send one MCP RPC per HTTP request. Free-form notes and raw sleep metadata
-are discarded. Numeric sleep totals and stage columns are retained. Ingest
-returns `written` for accepted daily rows and `actual_written` for changed rows.
+tools. Send one MCP RPC per HTTP request. Hosted discards client-supplied
+`notes` and `sleep_raw` before comparing sleep fields, so older line uploads
+can still update numeric metrics. Ingest reports `text_fields_discarded` when
+these fields contain values. JSON and MCP return `null` for these columns, and
+Markdown leaves them blank. The MCP `log_weight` tool accepts weight and date.
+
+Watch columns and older interval lines use the same stage partitioning as the
+private Worker. `sleep_hours` includes unspecified sleep and overlapping time
+that cannot be assigned to one stage. The named stage hours can sum to less than
+`sleep_hours` because Hosted omits the two residual counts in `sleep_raw`.
+Ingest returns `written` for accepted daily rows and `actual_written` for changed rows.
 Receipt `written` tracks actual changes. Receipt metadata uses fixed codes and
 allowlisted source categories. A receipt failure leaves a committed health write
 intact. No response contains the tenant digest. Responses use `Cache-Control:

@@ -8,7 +8,7 @@ const empty = (value: unknown) => value == null || (typeof value === "string" &&
 type LineFailure = "invalid_value" | "unknown_watch_unit" | "ambiguous_value";
 type DropReason = LineFailure | "outside_window" | "unknown_stand_value" | "unknown_sleep_stage"
   | "incomplete_sleep_day" | "incomplete_watch_day" | "conflicting_watch_samples"
-  | "unsupported_metric" | "empty_value" | "payload_rejected" | "write_failed";
+  | "unsupported_metric" | "empty_value" | "payload_rejected" | "write_failed" | "text_fields_discarded";
 type ColumnRejection = "sample_cap_reached" | "column_mismatch";
 export interface IngestTally {
   records: (DropReason | undefined)[] | null;
@@ -164,7 +164,7 @@ function lineQuantity(field: keyof typeof numericFields, raw: string) {
 const rawFailures = ["unknown_stand_value", "conflicting_watch_samples", "unknown_watch_unit", "ambiguous_value",
   "invalid_value"] as const satisfies readonly DropReason[];
 const watchWarnings = [...rawFailures, "unknown_sleep_stage", "incomplete_sleep_day",
-  "incomplete_watch_day"] as const satisfies readonly DropReason[];
+  "incomplete_watch_day", "text_fields_discarded"] as const satisfies readonly DropReason[];
 
 const haeWatch = {
   apple_exercise_time: ["exercise_min", { min: 1 }],
@@ -237,7 +237,8 @@ function expandWatchColumns(root: Record<string, unknown>, lines: string, tally:
   return [window, ...rows].join("\n");
 }
 
-export function parseIngest(input: unknown, tally: IngestTally = { records: null }): { days: Day[]; warnings: string[] } {
+export function parseIngest(input: unknown, tally: IngestTally = { records: null },
+  { discardText = false }: { discardText?: boolean } = {}): { days: Day[]; warnings: string[] } {
   const days = new Map<string, Day>();
   const seen = new Set<string>();
   const warnings = new Set<string>();
@@ -416,6 +417,13 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     }
     for (const [record, line] of business.entries()) {
       const [field, date, ...value] = line.split("|");
+      if (discardText && (field === "notes" || field === "sleep_raw")) {
+        // Text the deployment cannot store must not participate in day validation or conflict detection.
+        const reason = empty(value.join("|")) ? "empty_value" : "text_fields_discarded";
+        if (reason === "text_fields_discarded") warnings.add(reason);
+        drop(record, reason);
+        continue;
+      }
       try {
         if (field === "stand" && value.length === 1) rawSample("stand_hours", date, value[0], record);
         else if ((field === "resting_hr_sample" || field === "hrv_ms_sample") && (window || value.length === 1)) {
@@ -461,7 +469,7 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
             const hasTotal = set(date, "sleep_hours", sample.totalSleep);
             const stages = Object.fromEntries(["asleep", "core", "deep", "rem", "awake", "inBed"]
               .filter(stage => !empty(sample[stage])).map(stage => [stage, number(sample[stage])]));
-            if (hasTotal && Object.keys(stages).length) set(date, "sleep_raw", JSON.stringify(stages));
+            if (!discardText && hasTotal && Object.keys(stages).length) set(date, "sleep_raw", JSON.stringify(stages));
             const stageWrites = Object.entries(sleepStages).map(([stage, field]) => set(date, field, stages[stage]));
             if (!hasTotal && !stageWrites.includes(true)) drop(start + i, "empty_value");
           } else {
@@ -503,8 +511,11 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
       const row = object(entry);
       const date = sourceDay(row.date);
       seen.add(date);
-      const writes = fields.map(field => set(date, field, row[field]));
-      if (!writes.includes(true)) drop(record, "empty_value");
+      const writes = fields.map(field => discardText && (field === "notes" || field === "sleep_raw")
+        ? false : set(date, field, row[field]));
+      const discarded = discardText && (!empty(row.notes) || !empty(row.sleep_raw));
+      if (discarded) warnings.add("text_fields_discarded");
+      if (!writes.includes(true)) drop(record, discarded ? "text_fields_discarded" : "empty_value");
     }
   }
 
@@ -527,7 +538,8 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     const values: [Field, number | string][] = [];
     if (total > 0) {
       if (!window && days.get(date)?.sleep_hours !== undefined) return invalid();
-      values.push(["sleep_hours", total / hour], ["sleep_raw", JSON.stringify({
+      values.push(["sleep_hours", total / hour]);
+      if (!discardText) values.push(["sleep_raw", JSON.stringify({
         method: "stage_partition", unspecified_ms: ms.unspecified, conflict_ms: ms.conflict,
       })]);
       for (const stage of namedStages) values.push([sleepStages[stage], ms[stage] / hour]);

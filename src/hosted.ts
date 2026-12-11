@@ -80,13 +80,12 @@ async function ingest(request: Request, data: ReturnType<typeof tenantData>, ret
   let response: Response;
   try {
     const { text } = await readBody(request);
-    const { days, warnings } = parseIngest(ingestInput(text, mediaType(request)), tally);
+    const { days, warnings } = parseIngest(ingestInput(text, mediaType(request)), tally, { discardText: true });
     const metrics = days.map(day => ({ date: day.date, ...Object.fromEntries(metricFields
       .filter(field => typeof day[field] === "number").map(field => [field, day[field]])) }))
       .filter(day => Object.keys(day).length > 1);
     parsed = metrics.length;
     if (parsed > Math.min(retention, 30)) throw new InputError("too_many_days");
-    if (days.some(day => day.notes !== undefined || day.sleep_raw !== undefined)) warnings.push("text_fields_discarded");
     written = await data.write(metrics);
     response = Response.json({ ok: true, written: parsed, actual_written: written, warnings });
   } catch (cause) {

@@ -1,17 +1,18 @@
 # Apple Health MCP
 
 Sync daily Apple Health totals from an iPhone to a Cloudflare Worker and read
-them over REST or MCP. A single Worker and D1 database can run within Cloudflare's
-free plan limits. One instance shares one data store and one bearer credential.
+them over REST or MCP. The root config uses one D1 database and one bearer
+credential for a private single-tenant deployment.
 
 ## Deploy
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/stone16/apple-health-mcp)
 
 The button uses the root config for a single-tenant deployment. Cloudflare
-requires a public source repository. Its setup is expected to provision D1,
-write the new database ID into the root config, prompt for `API_TOKEN` and
-detect `npm run deploy`. That command preflights the provisioned database
+requires a public source repository. Confirm that your intended account uses
+Workers Free and review the resources before approving provisioning. The setup
+is expected to provision D1, write the new database ID into the root config,
+prompt for `API_TOKEN` and detect `npm run deploy`. That command preflights the provisioned database
 and migrates by binding name (`DB`). While the source is private, validation
 is limited to local migrations and dry-runs. Live provisioning and secret
 setup still need verification. [Cloudflare deployment button documentation](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
@@ -21,8 +22,9 @@ The separate [anonymous hosted Worker](HOSTED.md) is available for local testing
 ### CLI setup
 
 Install Node.js 22 or newer and run `npm ci`. In a clone, use a private,
-ignored copy of the deployment config. Create an empty D1 database once and
-copy its returned `database_id` into the existing `DB` entry in that copy.
+ignored copy of the deployment config. These commands provision live resources.
+Select your intended Workers Free account before creating an empty D1 database.
+Copy its returned `database_id` into the existing `DB` entry in that copy.
 Set `account_id` in that copy or supply `CLOUDFLARE_ACCOUNT_ID` in the shell
 for the account that owns this database.
 Use a unique Worker and database name if your account already has those names.
@@ -144,14 +146,16 @@ asleep millisecond once using offset-bearing timestamps. Repeated samples of the
 same stage count once. A millisecond with one named stage (Core, Deep or REM)
 belongs to that stage, even if an unspecified sample also covers it. Time with
 multiple named stages goes into `conflict_ms`. Time with only unspecified
-samples goes into `unspecified_ms`. Both are integer millisecond counts stored
-in `sleep_raw` with `method: "stage_partition"`. The three stages and the two
-residuals add up to total asleep time at millisecond precision.
+samples goes into `unspecified_ms`. The private Worker stores both integer
+millisecond counts in `sleep_raw` with `method: "stage_partition"`. The three
+stages and the two residuals add up to total asleep time at millisecond precision.
 
 A complete interval day with asleep time replaces the total, all three named
 stages and `sleep_raw` together. Zero means the upload contains no time that
 can be assigned to that stage. Stage averages include these zeros. Awake time
 is unioned separately when present. In-bed time contributes to neither total.
+The [hosted Worker](HOSTED.md#issuance-and-sync) keeps the same numeric interval
+totals and omits `sleep_raw`.
 
 HealthKit errors such as a locked health database, a system **No Samples Found**
 dialog when a metric has no visible source, and DNS, TLS or timeout errors
