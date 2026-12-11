@@ -4,8 +4,9 @@ export class InputError extends Error {}
 const invalid = () => { throw new InputError("invalid_payload"); };
 const empty = (value: unknown) => value == null || (typeof value === "string" && !value.trim());
 
-type DropReason = "outside_window" | "invalid_value" | "unknown_stand_value" | "unknown_sleep_stage"
-  | "incomplete_sleep_day" | "incomplete_watch_day" | "conflicting_watch_samples" | "unknown_watch_unit"
+type LineFailure = "invalid_value" | "unknown_watch_unit" | "ambiguous_value";
+type DropReason = LineFailure | "outside_window" | "unknown_stand_value" | "unknown_sleep_stage"
+  | "incomplete_sleep_day" | "incomplete_watch_day" | "conflicting_watch_samples"
   | "unsupported_metric" | "empty_value" | "payload_rejected" | "write_failed";
 export interface IngestTally {
   records: (DropReason | undefined)[] | null;
@@ -95,7 +96,12 @@ const displayUnits: Partial<Record<Field, readonly string[]>> = {
   distance_km: ["km"],
 };
 
-function lineQuantity(field: Field, raw: string) {
+function lineFailure(cause: InputError): LineFailure {
+  if (cause.message === "unknown_watch_unit" || cause.message === "ambiguous_value") return cause.message;
+  return "invalid_value";
+}
+
+function lineQuantity(field: keyof typeof numericFields, raw: string) {
   const parts = /^([0-9., '\u2019\u00a0\u202f]+)(.*)$/u.exec(raw.trim());
   if (!parts) return invalid();
   const unit = parts[2].trim().toLowerCase();
@@ -103,6 +109,9 @@ function lineQuantity(field: Field, raw: string) {
   const value = parts[1].trim();
   const grouped = /^[1-9]\d{0,2}([., '\u2019\u00a0\u202f])\d{3}(?:\1\d{3})*$/;
   if (field !== "steps" && field !== "stand_hours") {
+    if (numericFields[field][1] >= 1000 && /^[1-9]\d{0,2}[.,]\d{3}$/.test(value)) {
+      throw new InputError("ambiguous_value");
+    }
     const decimal = /^(.+)([.,])(\d+)$/.exec(value);
     if (decimal) {
       const integer = decimal[1];
@@ -116,6 +125,13 @@ function lineQuantity(field: Field, raw: string) {
   if (!/^\d+$/.test(value)) return invalid();
   return number(value);
 }
+
+// A malformed record keeps its own code. Other members of a failed group
+// inherit the first applicable reason in this order.
+const rawFailures = ["unknown_stand_value", "conflicting_watch_samples", "unknown_watch_unit", "ambiguous_value",
+  "invalid_value"] as const satisfies readonly DropReason[];
+const watchWarnings = [...rawFailures, "unknown_sleep_stage", "incomplete_sleep_day",
+  "incomplete_watch_day"] as const satisfies readonly DropReason[];
 
 const haeWatch = {
   apple_exercise_time: ["exercise_min", { min: 1 }],
@@ -138,13 +154,13 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
   const seen = new Set<string>();
   const warnings = new Set<string>();
   type Stage = { range: Range; tag: string; record: number };
-  const sleep = new Map<string, Stage[]>();
+  const sleep = new Map<string, { samples: Stage[]; invalidInterval: boolean }>();
   type RawField = "resting_hr" | "hrv_ms" | "stand_hours";
   type RawDay = {
     samples: Map<number, number>;
     stood: Set<string>;
     records: number[];
-    failure?: DropReason;
+    failures: Set<typeof rawFailures[number]>;
   };
   const rawByField = new Map<RawField, Map<string, RawDay>>();
   const direct = new Map<string, { records: number[]; conflict: boolean }>();
@@ -168,31 +184,37 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     return value;
   }
 
-  function rawSample(field: RawField, dateValue: string, raw: string, record: number) {
+  function rawSample(field: RawField, dateValue: string, raw: string | undefined, record: number) {
     const { date, time, clockHour } = timestamp(dateValue);
     if (!inWindow(date, record)) return;
-    let value: number | boolean | undefined;
-    if (field === "stand_hours") value = standTags.get(raw.trim().toLowerCase());
-    else value = validate(field, lineQuantity(field, raw));
     seen.add(date);
     const byDay = rawByField.get(field) ?? new Map<string, RawDay>();
-    const day: RawDay = byDay.get(date) ?? { samples: new Map(), stood: new Set(), records: [] };
+    const day: RawDay = byDay.get(date) ?? { samples: new Map(), stood: new Set(), records: [], failures: new Set() };
     byDay.set(date, day);
     rawByField.set(field, byDay);
     day.records.push(record);
     if (field === "stand_hours") {
+      const value = standTags.get(raw?.trim().toLowerCase() ?? "");
       if (value === true) day.stood.add(clockHour);
       else if (value === undefined) {
-        day.failure = "unknown_stand_value";
-        warnings.add(day.failure);
+        day.failures.add("unknown_stand_value");
+        warnings.add("unknown_stand_value");
       }
-    } else if (typeof value === "number") {
-      if (day.samples.has(time) && day.samples.get(time) !== value) {
-        day.failure = "conflicting_watch_samples";
-        warnings.add(day.failure);
-      }
-      day.samples.set(time, value);
+      return;
     }
+    let value: number;
+    try {
+      if (raw === undefined) return invalid();
+      value = validate(field, lineQuantity(field, raw));
+    } catch (cause) {
+      if (window && cause instanceof InputError) day.failures.add(lineFailure(cause));
+      throw cause;
+    }
+    if (day.samples.has(time) && day.samples.get(time) !== value) {
+      day.failures.add("conflicting_watch_samples");
+      warnings.add("conflicting_watch_samples");
+    }
+    day.samples.set(time, value);
   }
 
   function normalize(field: Field, raw: unknown) {
@@ -241,17 +263,23 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
   }
 
   function segment(startValue: unknown, endValue: unknown, label: unknown, record: number) {
-    const start = timestamp(startValue);
     const end = timestamp(endValue);
-    if (end.time <= start.time || end.time - start.time > 24 * hour) return invalid();
     const date = new Date(end.wall + 6 * hour).toISOString().slice(0, 10);
     if (!validDate(date)) return invalid();
     if (!inWindow(date, record)) return;
     seen.add(date);
+    const day = sleep.get(date) ?? { samples: [], invalidInterval: false };
+    sleep.set(date, day);
+    let start: ReturnType<typeof timestamp>;
+    try {
+      start = timestamp(startValue);
+      if (end.time <= start.time || end.time - start.time > 24 * hour) return invalid();
+    } catch (cause) {
+      if (window && cause instanceof InputError) day.invalidInterval = true;
+      throw cause;
+    }
     const tag = sleepTags.get(typeof label === "string" ? label.trim().toLowerCase() : "") ?? "";
-    const samples = sleep.get(date) ?? [];
-    samples.push({ range: [start.time, end.time], tag, record });
-    sleep.set(date, samples);
+    day.samples.push({ range: [start.time, end.time], tag, record });
   }
 
   function setDerived(date: string, values: [Field, number | string | null][], records: number[]) {
@@ -299,15 +327,17 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
       const [field, date, ...value] = line.split("|");
       try {
         if (field === "stand" && value.length === 1) rawSample("stand_hours", date, value[0], record);
-        else if ((field === "resting_hr_sample" || field === "hrv_ms_sample") && value.length === 1) {
-          rawSample(field === "resting_hr_sample" ? "resting_hr" : "hrv_ms", date, value[0], record);
-        } else if (field === "sleep" && value.length === 3) segment(date, value[0], value[1], record);
-        else if (fields.includes(field as Field) && value.length && (field === "notes" || value.length === 1)) {
+        else if ((field === "resting_hr_sample" || field === "hrv_ms_sample") && (window || value.length === 1)) {
+          rawSample(field === "resting_hr_sample" ? "resting_hr" : "hrv_ms", date,
+            value.length === 1 ? value[0] : undefined, record);
+        } else if (field === "sleep" && (window || value.length === 3)) {
+          segment(value.length === 3 ? date : undefined, value[0], value[1], record);
+        } else if (fields.includes(field as Field) && value.length && (field === "notes" || value.length === 1)) {
           directSample(lineDay(date), field as Field, value.join("|"), record);
         } else return invalid();
       } catch (cause) {
         if (!(cause instanceof InputError)) throw cause;
-        const reason = cause.message === "unknown_watch_unit" ? "unknown_watch_unit" : "invalid_value";
+        const reason = lineFailure(cause);
         drop(record, reason);
         if (!window) {
           if (reason === "unknown_watch_unit") return invalid();
@@ -389,14 +419,18 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
 
   const firstSleepDay = [...sleep.keys()].sort()[0];
   let incompleteSleep = false;
-  for (const [date, samples] of sleep) {
+  for (const [date, { samples, invalidInterval }] of sleep) {
     const unknown = samples.some(sample => !sample.tag);
     const edge = since ? Date.parse(date + "T00:00:00Z") - 6 * hour < since.wall : !window && date === firstSleepDay;
-    if (unknown || edge) {
+    if (unknown || edge || invalidInterval) {
       if (unknown) warnings.add("unknown_sleep_stage");
-      incompleteSleep = true;
+      if (unknown || edge) incompleteSleep = true;
       for (const { tag, record } of samples) {
-        if (tag !== "inbed") drop(record, unknown ? "unknown_sleep_stage" : "incomplete_sleep_day");
+        if (tag !== "inbed") {
+          if (!tag) drop(record, "unknown_sleep_stage");
+          else if (invalidInterval) drop(record, "invalid_value");
+          else drop(record, unknown ? "unknown_sleep_stage" : "incomplete_sleep_day");
+        }
       }
       continue;
     }
@@ -418,7 +452,7 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     for (const [date, day] of byDay) {
       const edge = since ? Date.parse(date + "T00:00:00Z") < since.wall : !window && date === firstDay;
       if (edge) warnings.add("incomplete_watch_day");
-      const failure = day.failure ?? (edge ? "incomplete_watch_day" : undefined);
+      const failure = rawFailures.find(reason => day.failures.has(reason)) ?? (edge ? "incomplete_watch_day" : undefined);
       if (failure) {
         for (const record of day.records) drop(record, failure);
         continue;
@@ -432,5 +466,6 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
     if (group.conflict) for (const record of group.records) drop(record, "conflicting_watch_samples");
   }
   if (seen.size > 40) throw new InputError("too_many_days");
-  return { days: [...days.values()].filter(day => Object.keys(day).length > 1), warnings: [...warnings] };
+  return { days: [...days.values()].filter(day => Object.keys(day).length > 1),
+    warnings: window ? watchWarnings.filter(warning => warnings.has(warning)) : [...warnings] };
 }

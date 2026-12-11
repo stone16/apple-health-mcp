@@ -154,6 +154,21 @@ Dates are source-local calendar dates. For daily line fields, prefer
 year-first slash dates (`2026/12/8`), Chinese year/month/day with 24-hour time
 (`2026年12月8日 10:37`), and English abbreviated month with 12-hour time
 (`Dec 8, 2026 at 10:37 AM`). Sleep intervals still require offset timestamps.
+In a `watch_window` upload, one unusable raw heart-rate or HRV sample suppresses
+that metric on its identified day. An invalid sleep interval with a usable end
+timestamp suppresses that day's interval-derived sleep fields and stages. Other
+metrics and days can still update. Without a Watch window, either error rejects
+the line upload.
+
+For decimal line fields whose range includes 1000, `1,234` and `1.234` are
+ambiguous. Use `1234`, a clearly grouped decimal such as `1,234.50` or
+`1.234,50`, an explicit six-place decimal such as `1.234000`, or a standard
+JSON number. `0.123` is unambiguous. For fields capped below 1000, `1.234` km
+and `68,125` kg are decimals. Step lines still accept strict integer grouping
+such as `1,234`. Ambiguous input returns HTTP 400 with `ambiguous_value` for a
+strict line upload. A Watch upload skips it with the same warning. Both receipts
+count affected records under `drop_reasons.ambiguous_value`.
+
 Fields are `steps`, `distance_km`,
 `active_kcal`, `sleep_hours`, `sleep_raw`, `weight_kg` and `notes`.
 Empty values preserve existing fields. Zero overwrites the field where valid.

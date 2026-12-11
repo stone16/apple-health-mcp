@@ -430,7 +430,7 @@ it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and 
   const samples = [
     "watch_window|2025-11-06",
     "steps|2025-10-30|99",
-    "active_kcal|2025-10-31|1.234",
+    "active_kcal|2025-10-31|1,234.000000",
     "exercise_min|2025-10-31|20",
     "stand|2025-10-30T23:30:00-04:00|Stood",
     "stand|2025-11-02T01:00:00-04:00|Stood",
@@ -453,7 +453,7 @@ it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and 
   const get = async () => (await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all()).results;
   const rows = await get();
   expect(rows).toEqual([
-    expect.objectContaining({ date: "2025-10-31", steps: null, active_kcal: 1.234, exercise_min: 20 }),
+    expect.objectContaining({ date: "2025-10-31", steps: null, active_kcal: 1234, exercise_min: 20 }),
     expect.objectContaining({ date: "2025-11-02", stand_hours: 2, resting_hr: 57, hrv_ms: 44 }),
     expect.objectContaining({ date: "2025-11-03", stand_hours: 0, hrv_ms: 1234.25 }),
     expect.objectContaining({ date: "2025-11-05", stand_hours: null, hrv_ms: 0.125 }),
@@ -462,7 +462,7 @@ it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and 
   expect(await (await submit(["watch_window|2025-11-06"])).json()).toEqual({ ok: true, written: 0, warnings: [] });
   expect(await get()).toEqual(rows);
   const raw = ["stand|2025-11-02T01:00:00-04:00|Stood", "stand|2025-11-03T01:00:00-05:00|Idle",
-    "hrv_ms_sample|2025-11-03T08:00:00.100-05:00|1.125"];
+    "hrv_ms_sample|2025-11-03T08:00:00.100-05:00|1.125000"];
   expect(await (await submit(raw)).json()).toEqual({ ok: true, written: 1, warnings: ["incomplete_watch_day"] });
   expect(await (await submit(["since|2025-11-02T00:00:00-04:00", ...raw])).json())
     .toEqual({ ok: true, written: 2, warnings: [] });
@@ -744,4 +744,115 @@ it("validates locale grouping and isolates conflicts between duplicate summaries
   expect(await attempt(hae)).toMatchObject({ source: "hae", segment: "all", received: 3, parsed: 1, written: 1,
     dropped: 2, drop_reasons: { unsupported_metric: 1, unknown_watch_unit: 1 } });
   expect(await bindings.DB.prepare("SELECT vo2_max FROM daily_metrics").first("vo2_max")).toBe(44);
+});
+
+it.each([
+  ["HRV with unknown unit", "hrv_ms_sample", "90.000000 ms", "90.000000 s", "unknown_watch_unit",
+    { hrv_ms: 42 }, { hrv_ms: 31 }, "31.000000 ms"],
+  ["resting HR with invalid value", "resting_hr_sample", "60.000000 bpm", "-1", "invalid_value",
+    { resting_hr: 53 }, { resting_hr: 55 }, "55.000000 bpm"],
+  ["HRV with ambiguous value", "hrv_ms_sample", "90.000000 ms", "1,234 ms", "ambiguous_value",
+    { hrv_ms: 42 }, { hrv_ms: 31 }, "31.000000 ms"],
+] as const)("preserves a complete day after %s", async (_label, field, valid, bad, reason, old, other, otherSample) => {
+  const prior = "2001-02-02";
+  const stored = { date: sample, ...old, stand_hours: 12, notes: "existing" };
+  const missing = `${field}|${sample}T02:00:00Z|${bad}`;
+  const partial = `${field}|${sample}T01:00:00Z|${valid}`;
+  for (const group of [[partial, missing], [missing, partial]]) {
+    await bindings.DB.exec("DELETE FROM daily_metrics");
+    await ingest(stored);
+    const lines = [...group, `${field}|${prior}T02:00:00Z|${otherSample}`, `steps|${sample}|32`];
+    const legacy = await ingest({ lines: lines.join("\n") });
+    expect(legacy.status).toBe(400);
+    expect(await legacy.json()).toEqual({ ok: false, error: reason === "ambiguous_value" ? reason : "invalid_payload" });
+    expect(await attempt(legacy)).toMatchObject({ http_status: 400, error_code: "invalid_payload", received: 4,
+      parsed: 0, written: 0, dropped: 4, drop_reasons: { [reason]: 1, payload_rejected: 3 } });
+    const watch = await ingest({ lines: [`watch_window|${sample}`, ...lines].join("\n") });
+    expect(await watch.json()).toEqual({ ok: true, written: 2, warnings: [reason] });
+    expect(await attempt(watch)).toMatchObject({ http_status: 200, error_code: null, received: 4,
+      parsed: 2, written: 2, dropped: 2, drop_reasons: { [reason]: 2 } });
+    const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+    expect(results).toEqual([expect.objectContaining({ date: prior, ...other }),
+      expect.objectContaining({ ...stored, steps: 32 })]);
+  }
+});
+
+it("counts a raw day's different failures once per record in either order", async () => {
+  await ingest({ date: sample, hrv_ms: 42 });
+  const lines = [
+    `hrv_ms_sample|${sample}T01:00:00Z|90 ms`,
+    `hrv_ms_sample|${sample}T02:00:00Z|90 s`,
+    `hrv_ms_sample|${sample}T03:00:00Z`,
+  ];
+  for (const group of [lines, [...lines].reverse()]) {
+    const response = await ingest({ lines: [`watch_window|${sample}`, ...group].join("\n") });
+    expect(await response.json()).toEqual({ ok: true, written: 0, warnings: ["unknown_watch_unit", "invalid_value"] });
+    expect(await attempt(response)).toMatchObject({ received: 3, parsed: 0, written: 0, dropped: 3,
+      drop_reasons: { unknown_watch_unit: 2, invalid_value: 1 } });
+  }
+  expect(await bindings.DB.prepare("SELECT hrv_ms FROM daily_metrics").first("hrv_ms")).toBe(42);
+});
+
+it.each([
+  ["zero duration", "2001-02-03T05:00:00Z"],
+  ["reversed duration", "2001-02-03T06:00:00Z"],
+  ["over 24 hours", "2001-02-02T04:59:00Z"],
+  ["malformed start", "bad-start"],
+])("preserves a complete sleep day with a %s segment", async (_label, start) => {
+  const prior = "2001-02-02";
+  const stored = { date: sample, sleep_hours: 9, sleep_core_hours: 5, sleep_deep_hours: 2, sleep_rem_hours: 2,
+    sleep_awake_hours: 0.5, sleep_raw: '{"method":"synthetic_prior"}' };
+  const valid = `sleep|${sample}T01:00:00Z|${sample}T03:00:00Z|Core|ignored`;
+  const bad = `sleep|${start}|${sample}T05:00:00Z|Deep|ignored`;
+  for (const group of [[valid, bad], [bad, valid]]) {
+    await bindings.DB.exec("DELETE FROM daily_metrics");
+    await ingest(stored);
+    const lines = [...group, `sleep|${prior}T01:00:00Z|${prior}T03:00:00Z|REM|ignored`, `steps|${sample}|32`];
+    const legacy = await ingest({ lines: lines.join("\n") });
+    expect(await legacy.json()).toEqual({ ok: false, error: "invalid_payload" });
+    expect(legacy.status).toBe(400);
+    expect(await attempt(legacy)).toMatchObject({ http_status: 400, written: 0, dropped: 4,
+      drop_reasons: { invalid_value: 1, payload_rejected: 3 } });
+    const watch = await ingest({ lines: [`watch_window|${sample}`, ...lines].join("\n") });
+    expect(await watch.json()).toEqual({ ok: true, written: 2, warnings: ["invalid_value"] });
+    expect(await attempt(watch)).toMatchObject({ received: 4, parsed: 2, written: 2, dropped: 2,
+      drop_reasons: { invalid_value: 2 } });
+    const { results } = await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all();
+    expect(results).toEqual([expect.objectContaining({ date: prior, sleep_hours: 2, sleep_rem_hours: 2 }),
+      expect.objectContaining({ ...stored, steps: 32 })]);
+  }
+});
+
+it("rejects ambiguous group-sized decimals and keeps unambiguous text and JSON numbers", async () => {
+  const old = { date: sample, active_kcal: 1234, exercise_min: 1200, resting_hr: 58, hrv_ms: 42, vo2_max: 45 };
+  await ingest(old);
+  const ambiguous = ["active_kcal|1,234 kcal", "active_kcal|1.234", "exercise_min|1.200 min",
+    "resting_hr|1,234 bpm", "hrv_ms|1.234 ms", "vo2_max|1,234"]
+    .map(line => line.replace("|", `|${sample}|`));
+  for (const line of ambiguous) {
+    const strict = await req("/ingest", { method: "POST", headers: { ...auth, "Content-Type": "text/plain" }, body: line });
+    expect(strict.status).toBe(400);
+    expect(await strict.json()).toEqual({ ok: false, error: "ambiguous_value" });
+    expect(await attempt(strict)).toMatchObject({ http_status: 400, error_code: "invalid_payload", received: 1,
+      parsed: 0, written: 0, dropped: 1, drop_reasons: { ambiguous_value: 1 } });
+  }
+  const mixed = await ingest({ lines: [`watch_window|${sample}`, ...ambiguous,
+    `steps|${sample}|1.234`, `distance_km|${sample}|1.234 km`, `weight_kg|${sample}|68,125 kg`].join("\n") });
+  expect(await mixed.json()).toEqual({ ok: true, written: 1, warnings: ["ambiguous_value"] });
+  expect(await attempt(mixed)).toMatchObject({ http_status: 200, error_code: null, received: 9,
+    parsed: 1, written: 1, dropped: 6, drop_reasons: { ambiguous_value: 6 } });
+  const get = () => bindings.DB.prepare("SELECT * FROM daily_metrics").first();
+  expect(await get()).toMatchObject({ ...old, steps: 1234, distance_km: 1.234, weight_kg: 68.125 });
+
+  const accepted = await ingest({ lines: [
+    `active_kcal|${sample}|1234 kcal`, `exercise_min|${sample}|1.234,125 min`,
+    `resting_hr|${sample}|1,234.125000 bpm`, `hrv_ms|${sample}|0.123 ms`,
+    `vo2_max|${sample}|1.234000`,
+  ].join("\n") });
+  expect(await accepted.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await attempt(accepted)).toMatchObject({ received: 5, parsed: 1, dropped: 0 });
+  expect(await get()).toMatchObject({ active_kcal: 1234, exercise_min: 1234.125, resting_hr: 1234.125,
+    hrv_ms: 0.123, vo2_max: 1.234 });
+  expect((await ingest({ date: sample, active_kcal: 1.234 })).status).toBe(200);
+  expect(await get()).toMatchObject({ active_kcal: 1.234 });
 });
