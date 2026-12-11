@@ -69,7 +69,8 @@ shortcuts sign --mode anyone -i unsigned-watch.shortcut -o Apple-Health-Sync-Wat
 Import the signed file on the iPhone. Fill in the two import questions once.
 
 1. Enter your direct HTTPS Worker URL ending in `/ingest`, with no query,
-   fragment or redirects.
+   fragment or redirects. A custom domain uses the same format, for example
+   `https://health.example.com/ingest`.
 2. Paste the exact Worker `API_TOKEN` with no `Bearer` prefix or whitespace.
 
 The configured copy stores both values in plain text, visible in its Shortcuts
@@ -105,9 +106,24 @@ eight independent POSTs in order: steps and distance, active calories, exercise
 minutes, resting heart rate, HRV (SDNN), stand hours, sleep, and weight (kg).
 The iPhone queries eight days of samples, or nine for sleep, to buffer the
 earliest boundary. The Worker accepts samples for the seven calendar days ending
-on the phone's run date. HTTP error responses leave later uploads eligible to
-run. An empty query that returns to Shortcuts still sends a control-only POST
-and preserves the stored values.
+on the phone's run date, which the Shortcut captures once. The extra day buffers
+can produce `outside_window` receipt counts. They cover the first full local day
+and sleep intervals that start before it. Samples captured after midnight in a
+run that crosses midnight can also be outside that run's fixed window.
+
+HRV, Stand and Sleep send columns from a single sample collection per segment.
+Each segment counts the entire query result before formatting columns. If the
+count exceeds 1,500 HRV samples, 400 Stand samples or 1,500 Sleep samples, the
+Shortcut sends the count with empty columns. The Worker refuses to write any
+part of an oversized segment. An empty query that returns to Shortcuts still
+sends a zero-count POST and preserves the stored values.
+
+Use a Worker that supports `watch_columns_v1` with this Watch Shortcut.
+The Worker returns HTTP 200 with `{"ok":false,"error":"invalid_payload"}` for
+business rejections of a recognized column request so the Shortcut can continue
+to the next POST. Check the receipt's error and counts to see whether a segment
+was accepted. The other Shortcuts and existing HTTP requests use their original
+formats and status codes.
 
 Stand hours count distinct local clock hours with a Stood sample. Resting heart
 rate and HRV average distinct samples per source-local day. The same instant
@@ -207,7 +223,8 @@ rows even during periods without uploads. Each receipt has a server-generated
 ID, UTC receipt time, source, segment, HTTP status, a fixed error code and counts.
 
 - `received` counts nonblank business lines excluding `watch_window` and
-  `since`, submitted JSON rows, or elements of HAE metric data arrays.
+  `since`, submitted JSON rows, or elements of HAE metric data arrays. For a
+  versioned Watch column request it reports the original sample count.
 - `parsed` counts sparse daily rows prepared for writing.
 - `written` counts changed D1 rows. An identical replay changes zero rows.
   The legacy ingest response still uses `written` for the prepared row count.
@@ -217,6 +234,8 @@ ID, UTC receipt time, source, segment, HTTP status, a fixed error code and count
   discarded member of a suppressed group. Aggregation, agreeing duplicates
   and unchanged replays do not count as drops. If input cannot be enumerated,
   `received`, `dropped` and `drop_reasons` are null.
+  A Watch column request with a valid count can report `sample_cap_reached`
+  or `column_mismatch` for an entire rejected segment.
 
 Receipts omit sample dates, values, raw lines, credentials, IP addresses and
 exceptions. Authentication failures create no receipt. A receipt storage failure

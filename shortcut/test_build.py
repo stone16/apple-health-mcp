@@ -31,7 +31,7 @@ class ShortcutTests(unittest.TestCase):
         for sleep, watch, digest in [
             (False, False, "5521b166452c97b1b63d996c78c0f6c5e4488679778ee11d445a2d3bff9fcde1"),
             (True, False, "593d49073eb20679e8a9ff1e64be52109e10955ccad4cdac4d67f9bf62cd4408"),
-            (False, True, "4677db62ca70338d4db7702a1c70ea2e655a062824260428eb5e7519f0b9e515"),
+            (False, True, "2cc161ca6bb275b9d42820000d9a80c88c83f0d859031ea15bab5bb475e243c0"),
         ]:
             self.assertEqual(hashlib.sha256(plistlib.dumps(build(sleep, watch=watch))).hexdigest(), digest)
 
@@ -76,20 +76,26 @@ class ShortcutTests(unittest.TestCase):
                 posts.append(index)
         self.assertEqual(pending, [])
         self.assertEqual(len(posts), 8)
+        caps = {"hrv": 1500, "stand": 400, "sleep": 1500}
+        start = 14
         for key, post in zip(("base", "active_kcal", "exercise_min", "rhr", "hrv", "stand", "sleep", "weight_kg"), posts, strict=True):
             params = actions[post][1]
             self.assertEqual(params["UUID"], identifier(f"{key}-response"))
-            self.assertEqual(actions[post - 1][0], "text.combine")
-            self.assertEqual(actions[post - 1][1]["UUID"], identifier(f"{key}-lines"))
-            body, = params["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
-            self.assertEqual(body["WFKey"]["Value"]["string"], "lines")
-            self.assertEqual(len(references(body["WFValue"], f"{key}-lines")), 1)
+            if key in caps:
+                self.assert_column_segment(actions[start:post + 1], key, caps[key])
+            else:
+                self.assertEqual(actions[post - 1][0], "text.combine")
+                self.assertEqual(actions[post - 1][1]["UUID"], identifier(f"{key}-lines"))
+                body, = params["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+                self.assertEqual(body["WFKey"]["Value"]["string"], "lines")
+                self.assertEqual(len(references(body["WFValue"], f"{key}-lines")), 1)
             self.assertFalse(any(references(p, f"{key}-response") for _, p in actions[post + 1:]))
-        self.assertEqual(ids.count("conditional"), 4)
+            start = post + 1
+        self.assertEqual(ids.count("conditional"), 22)
         self.assertEqual([i for i, name in enumerate(ids) if name == "exit"], [5, 10])
         self.assertEqual(ids.count("getvalueforkey"), 0)
         resets = [p for n, p in actions if n == "setvariable"]
-        self.assertEqual(len(resets), 8)
+        self.assertEqual(len(resets), 5)
         for reset in resets:
             self.assertEqual(len(references(reset, "watch-window")), 1)
 
@@ -109,9 +115,85 @@ class ShortcutTests(unittest.TestCase):
         })
         dates = [params["WFDateFormat"] for name, params in actions if name == "format.date"]
         self.assertEqual(dates.count("yyyy-MM-dd"), 6)
-        self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 5)
+        self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 1)
         self.assertEqual([p["WFNumberFormatDecimalPlaces"] for n, p in actions if n == "format.number"], [6, 6, 6])
         self.assertNotIn(b"VO2 Max", candidate)
+
+    def assert_column_segment(self, actions, key, cap):
+        names = [name for name, _ in actions]
+        columns = {"start": "Start Date", "value": "Value"}
+        if key == "sleep":
+            columns["end"] = "End Date"
+        combines = ["text.combine", "format.number", "text.combine"] if key == "hrv" else ["text.combine"] * len(columns)
+        self.assertEqual(names, [
+            "nothing", "filter.health.quantity", "count", "conditional", "dictionary", "conditional", "conditional",
+            *combines, "dictionary", "conditional", "dictionary", "conditional", "conditional", "downloadurl",
+        ])
+        sample = "hrv_ms_sample" if key == "hrv" else key
+        self.assertEqual(actions[1][1]["UUID"], identifier(sample))
+        self.assertIs(actions[1][1]["WFContentItemLimitEnabled"], False)
+        self.assertNotIn("WFContentItemLimitNumber", actions[1][1])
+        self.assertEqual(actions[2][1]["WFCountType"], "Items")
+        self.assertEqual(len(references(actions[2][1]["Input"], sample)), 1)
+        for i, bound, group in ((3, cap, "over-cap"), (6, 0, "nonempty")):
+            branch = actions[i][1]
+            self.assertEqual(branch["GroupingIdentifier"], identifier(f"{key}-{group}"))
+            self.assertEqual(branch["WFControlFlowMode"], 0)
+            self.assertEqual(branch["WFCondition"], 2)
+            self.assertEqual(branch["WFNumberValue"], bound)
+            self.assertEqual(len(references(branch["WFInput"], f"{key}-count")), 1)
+        self.assertEqual(actions[5][1]["GroupingIdentifier"], actions[3][1]["GroupingIdentifier"])
+        self.assertEqual(actions[5][1]["WFControlFlowMode"], 1)
+        self.assertEqual(actions[-5][1]["GroupingIdentifier"], actions[6][1]["GroupingIdentifier"])
+        self.assertEqual(actions[-5][1]["WFControlFlowMode"], 1)
+        self.assertEqual(actions[-3][1]["GroupingIdentifier"], actions[6][1]["GroupingIdentifier"])
+        self.assertEqual(actions[-3][1]["WFControlFlowMode"], 2)
+        self.assertEqual(actions[-2][1]["GroupingIdentifier"], actions[3][1]["GroupingIdentifier"])
+        self.assertEqual(actions[-2][1]["WFControlFlowMode"], 2)
+        self.assertEqual(actions[-2][1]["UUID"], identifier(f"{key}-body"))
+        for name, p in actions:
+            if name != "text.combine":
+                continue
+            column, = [col for col in columns if identifier(f"{key}-column-{col}") == p["UUID"]]
+            self.assertEqual(p["WFTextSeparator"], "New Lines")
+            self.assertEqual(p["text"]["WFSerializationType"], "WFTextTokenAttachment")
+            attr = p["text"]
+            if key == "hrv" and column == "value":
+                self.assertEqual(len(references(attr, f"{sample}-quantity")), 1)
+                number, = [params for action, params in actions if action == "format.number"]
+                self.assertEqual(number["WFNumberFormatDecimalPlaces"], 6)
+                attr = number["WFNumber"]
+            self.assertEqual(len(references(attr, sample)), 1)
+            ag = attr["Value"]["Aggrandizements"]
+            self.assertEqual(ag[0], {"Type": "WFPropertyVariableAggrandizement",
+                                     "PropertyName": columns[column], "PropertyUserInfo": 0})
+            self.assertEqual(ag[1:], [] if column == "value" else [{
+                "Type": "WFDateFormatVariableAggrandizement",
+                "WFDateFormatStyle": "Custom", "WFDateFormat": "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX",
+                "WFISO8601IncludeTime": False,
+            }])
+        for i in (4, len(actions) - 6, len(actions) - 4):
+            items = actions[i][1]["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
+            body = {item["WFKey"]["Value"]["string"]: item for item in items}
+            self.assertEqual(set(body), set(columns))
+            for column in columns:
+                value = body[column]["WFValue"]
+                if i in (4, len(actions) - 4):
+                    self.assertEqual(value["Value"], {"string": "", "attachmentsByRange": {}})
+                else:
+                    self.assertEqual(len(references(value, f"{key}-column-{column}")), 1)
+        items = actions[-1][1]["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
+        body = {item["WFKey"]["Value"]["string"]: item for item in items}
+        self.assertEqual(set(body), {"lines", "count", *columns})
+        self.assertEqual(body["count"]["WFItemType"], 3)
+        self.assertEqual(len(references(body["count"]["WFValue"], f"{key}-count")), 1)
+        self.assertEqual(len(references(body["lines"]["WFValue"], "watch-window")), 1)
+        self.assertEqual(body["lines"]["WFValue"]["Value"]["string"], f"\ufffc\nwatch_columns_v1|{key}")
+        for column in columns:
+            ref, = references(body[column]["WFValue"], f"{key}-body")
+            self.assertEqual(ref["Aggrandizements"], [{
+                "Type": "WFDictionaryValueVariableAggrandizement", "DictionaryKey": column,
+            }])
 
     def test_determinism_and_health_fields(self):
         for sleep in (False, True):
@@ -229,7 +311,7 @@ class ShortcutTests(unittest.TestCase):
         for workflow in (build(), build(True), build(watch=True)):
             actions = workflow["WFWorkflowActions"]
             ids = {a["WFWorkflowActionIdentifier"].removeprefix("is.workflow.actions.") for a in actions}
-            self.assertFalse(ids & {"ask", "choosefrommenu", "showresult", "notification", "count",
+            self.assertFalse(ids & {"ask", "choosefrommenu", "showresult", "notification",
                                     "output", "exitwithresult"})
             self.assertFalse(any(any(word in name for word in ("file", "clipboard", "note")) for name in ids))
             self.assertEqual(actions[-1], {

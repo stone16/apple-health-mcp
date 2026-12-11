@@ -18,7 +18,11 @@ export async function recordReceipt(db: D1Database, request: Request, receivedAt
   try {
     const dropReasons: Record<string, number> = {};
     let dropped = 0;
-    if (tally.records !== null) {
+    const received = tally.rejected?.count ?? tally.records?.length ?? null;
+    if (tally.rejected) {
+      dropped = tally.rejected.count;
+      dropReasons[tally.rejected.reason] = dropped;
+    } else if (tally.records !== null) {
       for (const reason of tally.records) {
         const code = reason ?? (status === 500 ? "write_failed" : error ? "payload_rejected" : null);
         if (code) {
@@ -34,7 +38,7 @@ export async function recordReceipt(db: D1Database, request: Request, receivedAt
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(id, receivedAt, classify(request.headers.get("X-Sync-Source"), sources),
           classify(request.headers.get("X-Sync-Segment"), segments), status, error,
-          tally.records?.length ?? null, parsed, written, tally.records === null ? null : dropped, JSON.stringify(dropReasons)),
+          received, parsed, written, received === null ? null : dropped, JSON.stringify(dropReasons)),
       db.prepare(`DELETE FROM sync_receipts WHERE received_at <= ? OR rowid <=
         (SELECT rowid FROM sync_receipts ORDER BY rowid DESC LIMIT 1 OFFSET ?)`).bind(cutoff(), retention.max_rows),
     ]);

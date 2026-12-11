@@ -55,6 +55,14 @@ def dictionary(**entries):
     ]})
 
 
+def column_payload(lines, count, **columns):
+    body = dictionary(lines=lines, **columns)
+    body["Value"]["WFDictionaryFieldValueItems"].insert(1, {
+        "WFItemType": 3, "WFKey": text("count"), "WFValue": attachment(count),
+    })
+    return body
+
+
 def property_ref(name):
     aggrandizements = [{"Type": "WFPropertyVariableAggrandizement",
                         "PropertyName": name, "PropertyUserInfo": 0}]
@@ -75,6 +83,8 @@ def health_filter(kind, days):
 
 
 BASE_METRICS = (("steps", "Steps", "count"), ("distance_km", "Walking + Running Distance", "km"))
+WATCH_COLUMN_CAPS = {"hrv": 1500, "stand": 400, "sleep": 1500}
+WATCH_DATETIME = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"
 WATCH_SEGMENTS = (
     ("base", BASE_METRICS),
     ("active_kcal", (("active_kcal", "Active Calories", "kcal"),)),
@@ -120,7 +130,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
             WFDateFormatStyle="Custom", WFDateFormat=pattern)
         return output(name, "Formatted Date")
 
-    def post(lines, response_name, source, segment):
+    def post(lines, response_name, source, segment, *, body=None):
         headers = {"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")}
         if fixture is None:
             headers.update({"X-Sync-Source": text(source), "X-Sync-Segment": text(segment)})
@@ -129,7 +139,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
                 Authorization=text("Bearer ", output("token", "Text")),
                 **headers,
             ),
-            WFJSONValues=dictionary(lines=text(lines)))
+            WFJSONValues=dictionary(lines=text(lines)) if body is None else body)
 
     def response_field(response_name, key, name):
         add("getvalueforkey", name, WFInput=attachment(output(response_name, "Contents of URL")),
@@ -148,11 +158,63 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
         add("gettext", f"{metric}-line", WFTextActionText=text(*parts))
         add("appendvariable", WFVariableName="Lines", WFInput=attachment(output(f"{metric}-line", "Text")))
 
+    def collect_columns(key, metric, kind, unit):
+        params = {"WFContentItemFilter": health_filter(kind, 9 if key == "sleep" else 8),
+                  "WFContentItemLimitEnabled": False}
+        if unit:
+            params["WFHKSampleFilteringUnit"] = unit
+        add("nothing")
+        add("filter.health.quantity", metric, **params)
+        samples = output(metric, "Health Samples")
+        add("count", f"{key}-count", Input=attachment(samples), WFCountType="Items")
+        count = output(f"{key}-count", "Count")
+        count_input = {"Type": "Variable", "Variable": attachment(count)}
+        lines = text(output("watch-window", "Text"), f"\nwatch_columns_v1|{key}")
+        props = {"start": "Start Date"}
+        if key == "sleep":
+            props["end"] = "End Date"
+        props["value"] = "Value"
+
+        # Count the unlimited Find output. Neither an empty nor an oversized
+        # collection needs any work on individual samples.
+        cap = f"{key}-over-cap"
+        nonempty = f"{key}-nonempty"
+        empty_columns = dictionary(**{column: text("") for column in props})
+        branch(cap, 0, WFInput=count_input, WFCondition=2, WFNumberValue=WATCH_COLUMN_CAPS[key])
+        add("dictionary", WFItems=empty_columns)
+        branch(cap, 1)
+        branch(nonempty, 0, WFInput=count_input, WFCondition=2, WFNumberValue=0)
+        columns = {}
+        for column, prop in props.items():
+            ref = {**samples, "Aggrandizements": property_ref(prop)["Aggrandizements"]}
+            if column != "value":
+                ref["Aggrandizements"].append({
+                    "Type": "WFDateFormatVariableAggrandizement",
+                    "WFDateFormatStyle": "Custom", "WFDateFormat": WATCH_DATETIME,
+                    "WFISO8601IncludeTime": False,
+                })
+            elif key == "hrv":
+                add("format.number", f"{metric}-quantity", WFNumber=attachment(ref),
+                    WFNumberFormatDecimalPlaces=6)
+                ref = output(f"{metric}-quantity", "Formatted Number")
+            add("text.combine", f"{key}-column-{column}", text=attachment(ref), WFTextSeparator="New Lines")
+            columns[column] = text(output(f"{key}-column-{column}", "Combined Text"))
+        add("dictionary", WFItems=dictionary(**columns))
+        branch(nonempty, 1)
+        add("dictionary", WFItems=empty_columns)
+        branch(nonempty, 2, UUID=identifier(f"{key}-columns"))
+        branch(cap, 2, UUID=identifier(f"{key}-body"))
+        columns = {column: text({
+            **output(f"{key}-body", "If Result"),
+            "Aggrandizements": [{"Type": "WFDictionaryValueVariableAggrandizement", "DictionaryKey": column}],
+        }) for column in props}
+        post(None, f"{key}-response", "shortcut_watch", key, body=column_payload(lines, count, **columns))
+
     def collect_watch(key, metrics):
         add("setvariable", WFVariableName="Lines", WFInput=attachment(output("watch-window", "Text")))
         for metric, kind, unit in metrics:
-            raw = metric.endswith("_sample") or unit is None
-            params = {"WFContentItemFilter": health_filter(kind, 9 if metric == "sleep" else 8),
+            raw = metric.endswith("_sample")
+            params = {"WFContentItemFilter": health_filter(kind, 8),
                       "WFContentItemLimitEnabled": False}
             if unit:
                 params["WFHKSampleFilteringUnit"] = unit
@@ -162,7 +224,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
             add("filter.health.quantity", metric, **params)
             samples = output(metric, "Health Samples")
             group = start_repeat(metric, samples)
-            pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" if raw else "yyyy-MM-dd"
+            pattern = WATCH_DATETIME if raw else "yyyy-MM-dd"
             start = format_date(f"{metric}-start", property_ref("Start Date"), pattern)
             value = property_ref("Value")
             if metric.endswith("_sample") or metric == "weight_kg":
@@ -174,9 +236,6 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
                     WFRoundTo="Hundredths" if metric == "distance_km" else "Ones Place", WFRoundMode="Normal")
                 value = output(f"{metric}-quantity", "Rounded Number")
             parts = [f"{metric}|", start, "|", value]
-            if metric == "sleep":
-                end = format_date("sleep-end", property_ref("End Date"), pattern)
-                parts = ["sleep|", start, "|", end, "|", value, "|", property_ref("Duration")]
             append_line(metric, parts)
             add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
         add("text.combine", f"{key}-lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
@@ -200,7 +259,11 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
         date = format_date("watch-date", output("watch-now", "Date"), "yyyy-MM-dd")
         add("gettext", "watch-window", WFTextActionText=text("watch_window|", date))
         for key, metrics in WATCH_SEGMENTS:
-            collect_watch(key, metrics)
+            if key in WATCH_COLUMN_CAPS:
+                (metric, kind, unit), = metrics
+                collect_columns(key, metric, kind, unit)
+            else:
+                collect_watch(key, metrics)
     else:
         add("gettext", "empty-lines", WFTextActionText=text(" "))
         add("setvariable", WFVariableName="Lines", WFInput=attachment(output("empty-lines", "Text")))

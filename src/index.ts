@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { baseFields, watchFields, today, windowRows, write, type Env } from "./db";
-import { InputError, parseIngest, type IngestTally } from "./ingest";
+import { InputError, parseIngest, WatchColumnError, type IngestTally } from "./ingest";
 import { handleMcp } from "./mcp";
 import { recordReceipt, syncStatus, type ReceiptError } from "./receipts";
 
@@ -104,7 +104,8 @@ async function ingest(request: Request, env: Env, ctx: ExecutionContext, diagnos
   } catch (cause) {
     code = ingestErrorCode(cause);
     if (diagnostics) diagnostics.errorCode = code;
-    const status = code === "internal_error" ? 500 : code === "body_too_large" ? 413
+    // Versioned Watch clients can proceed to the next independent POST after a business rejection.
+    const status = cause instanceof WatchColumnError ? 200 : code === "internal_error" ? 500 : code === "body_too_large" ? 413
       : code === "unsupported_content_type" ? 415 : 400;
     response = error(cause instanceof InputError ? cause.message : code, status);
   }

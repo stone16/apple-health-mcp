@@ -1,6 +1,7 @@
 import { fields, mean, numericFields, shift, validDate, type Day, type Field } from "./db";
 
 export class InputError extends Error {}
+export class WatchColumnError extends InputError {}
 const invalid = () => { throw new InputError("invalid_payload"); };
 const empty = (value: unknown) => value == null || (typeof value === "string" && !value.trim());
 
@@ -8,8 +9,10 @@ type LineFailure = "invalid_value" | "unknown_watch_unit" | "ambiguous_value";
 type DropReason = LineFailure | "outside_window" | "unknown_stand_value" | "unknown_sleep_stage"
   | "incomplete_sleep_day" | "incomplete_watch_day" | "conflicting_watch_samples"
   | "unsupported_metric" | "empty_value" | "payload_rejected" | "write_failed";
+type ColumnRejection = "sample_cap_reached" | "column_mismatch";
 export interface IngestTally {
   records: (DropReason | undefined)[] | null;
+  rejected?: { count: number; reason: ColumnRejection };
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -148,6 +151,61 @@ const hae = {
   weight_body_mass: ["weight_kg", { kg: 1, lb: 0.45359237 }],
   body_mass: ["weight_kg", { kg: 1, lb: 0.45359237 }],
 } satisfies Record<string, [Field, Record<string, number>]>;
+
+const watchColumns = {
+  hrv: { cap: 1500, field: "hrv_ms_sample" },
+  stand: { cap: 400, field: "stand" },
+  sleep: { cap: 1500, field: "sleep" },
+} as const;
+
+function expandWatchColumns(root: Record<string, unknown>, lines: string, tally: IngestTally) {
+  // Only a reserved control line opts in. Legacy objects may use any of the extra keys.
+  if (!/^watch_columns_/m.test(lines)) return lines;
+  const [window, marker, ...trailing] = lines.split("\n");
+  const windowPrefix = "watch_window|";
+  const kind = /^watch_columns_v1\|(hrv|stand|sleep)$/.exec(marker)?.[1] as keyof typeof watchColumns | undefined;
+  if (trailing.length || !kind || !window.startsWith(windowPrefix) || !validDate(window.slice(windowPrefix.length))) {
+    return invalid();
+  }
+  const { cap, field } = watchColumns[kind];
+  const rawCount = root.count;
+  const count = typeof rawCount === "string" && /^(?:0|[1-9][0-9]{0,15})$/.test(rawCount)
+    ? Number(rawCount) : rawCount;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || Object.is(count, -0)) {
+    throw new WatchColumnError("invalid_payload");
+  }
+  const reject = (reason: ColumnRejection): never => {
+    tally.rejected = { count, reason };
+    throw new WatchColumnError("invalid_payload");
+  };
+  // The count is checked before allocating per-record storage or inspecting any columns.
+  if (count > cap) return reject("sample_cap_reached");
+  const keys = kind === "sleep" ? ["start", "end", "value"] : ["start", "value"];
+  if (Object.keys(root).length !== keys.length + 2) return reject("column_mismatch");
+  const columns = keys.map(key => {
+    const value = root[key];
+    if (typeof value !== "string") return reject("column_mismatch");
+    const tokens = value === "" ? [] : value.split("\n");
+    if (tokens.length !== count) return reject("column_mismatch");
+    for (const token of tokens) {
+      if (!token.trim() || !/^[^|\x00-\x1f\x7f]{1,64}$/u.test(token)) return reject("column_mismatch");
+      if (key !== "value") {
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(?:Z|[+-]\d{2}:\d{2})$/.test(token)) {
+          return reject("column_mismatch");
+        }
+        try { timestamp(token); } catch (cause) {
+          if (!(cause instanceof InputError)) throw cause;
+          return reject("column_mismatch");
+        }
+      }
+    }
+    return tokens;
+  });
+  const rows = columns[0].map((start, i) => kind === "sleep"
+    ? `sleep|${start}|${columns[1][i]}|${columns[2][i]}|`
+    : `${field}|${start}|${columns[1][i]}`);
+  return [window, ...rows].join("\n");
+}
 
 export function parseIngest(input: unknown, tally: IngestTally = { records: null }): { days: Day[]; warnings: string[] } {
   const days = new Map<string, Day>();
@@ -308,7 +366,7 @@ export function parseIngest(input: unknown, tally: IngestTally = { records: null
   const root = typeof input === "object" && input !== null && !Array.isArray(input) ? object(input) : {};
   if ("lines" in root) {
     if (typeof root.lines !== "string") return invalid();
-    input = root.lines;
+    input = expandWatchColumns(root, root.lines, tally);
   }
   if (typeof input === "string") {
     const lines = input.split(/\r?\n/).filter(line => line.trim());

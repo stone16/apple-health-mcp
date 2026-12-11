@@ -856,3 +856,144 @@ it("rejects ambiguous group-sized decimals and keeps unambiguous text and JSON n
   expect((await ingest({ date: sample, active_kcal: 1.234 })).status).toBe(200);
   expect(await get()).toMatchObject({ active_kcal: 1.234 });
 });
+
+const columnBody = (kind: "hrv" | "stand" | "sleep", start: string[], value: string[], end?: string[]) => ({
+  lines: `watch_window|2001-02-09\nwatch_columns_v1|${kind}`,
+  count: start.length,
+  start: start.join("\n"),
+  value: value.join("\n"),
+  ...(end && { end: end.join("\n") }),
+});
+
+it.each([
+  ["hrv", "hrv_ms_sample", [
+    "2001-02-03T01:00:00.000+05:30", "2001-02-03T05:00:00.000+05:30", "2001-02-03T05:00:00.000+05:30",
+    "2001-02-04T01:00:00.000Z", "2001-02-04T01:00:00.000Z", "2001-02-10T01:00:00.000Z",
+  ], ["40.000000", "43.000000", "43,000000", "43.000000", "44.000000", "1.000000"], undefined],
+  ["stand", "stand", [
+    "2001-02-02T23:00:00.000-03:30", "2001-02-03T00:00:00.000-03:30",
+    "2001-02-03T01:00:00.000-04:00", "2001-02-03T01:00:00.000-05:00", "2001-02-03T03:00:00.000-04:00",
+    "2001-02-04T01:00:00.000Z",
+  ], ["Stood", "站立", "Stood", "Stood", "靜止", "unknown"], undefined],
+  ["sleep", "sleep", [
+    "2001-02-02T17:00:00.000+05:30", "2001-02-02T18:00:00.000+05:30", "2001-02-02T23:00:00.000+05:30",
+    "2001-02-03T01:00:00.000-04:00", "2001-02-04T01:00:00.000Z",
+  ], ["Asleep", "核心睡眠", "深層睡眠", "REM", "unknown"],
+  ["2001-02-02T17:59:59.999+05:30", "2001-02-03T01:00:00.000+05:30", "2001-02-03T03:00:00.000+05:30",
+    "2001-02-03T01:00:00.000-05:00", "2001-02-04T02:00:00.000Z"]],
+] as const)("matches old %s lines, receipts and replays through D1", async (kind, field, starts, values, ends) => {
+  const headers = { ...auth, "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": kind };
+  const body = columnBody(kind, [...starts], [...values], ends ? [...ends] : undefined);
+  const legacy = { lines: body.lines.split("\n")[0] + "\n" + starts.map((start, i) => ends
+    ? `${field}|${start}|${ends[i]}|${values[i]}|some duration` : `${field}|${start}|${values[i]}`).join("\n") };
+  const get = async () => (await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all()).results;
+  const receipt = async (response: Response) => (await bindings.DB.prepare(
+    "SELECT source, segment, http_status, error_code, received, parsed, written, dropped, drop_reasons FROM sync_receipts WHERE id = ?",
+  ).bind(response.headers.get("X-Sync-Receipt-Id")).first());
+  const old = await ingest(legacy, headers);
+  expect(old.status).toBe(200);
+  const oldRows = (await get()).map(({ updated_at, ...row }) => row);
+  expect(oldRows).toHaveLength(1);
+  if (kind === "hrv") expect(oldRows[0]).toMatchObject({ date: sample, hrv_ms: 41.5 });
+  if (kind === "stand") expect(oldRows[0]).toMatchObject({ date: sample, stand_hours: 2 });
+  await bindings.DB.exec("DELETE FROM daily_metrics");
+  const next = await ingest(body, headers);
+  expect(next.status).toBe(200);
+  expect(await next.json()).toEqual(await old.json());
+  expect(await receipt(next)).toEqual(await receipt(old));
+  const rows = await get();
+  expect(rows.map(({ updated_at, ...row }) => row)).toEqual(oldRows);
+  expect((await ingest(body, headers)).status).toBe(200);
+  expect(await get()).toEqual(rows);
+});
+
+it("keeps legacy JSON formats and extra keys independent of column opt-in", async () => {
+  const extras = { kind: "sleep", count: "-bad", start: false, value: {}, end: null };
+  for (const legacy of [
+    { lines: `watch_window|2001-02-09\nsteps|${sample}|2` },
+    { data: { metrics: [] } }, { days: [{ date: sample, steps: 3 }] }, { date: sample, steps: 4 },
+  ]) {
+    expect((await ingest({ ...legacy, ...extras })).status).toBe(200);
+  }
+  expect((await ingest([{ date: sample, ...extras, steps: 5 }])).status).toBe(200);
+});
+
+it.each([["hrv", 1500], ["stand", 400], ["sleep", 1500]] as const)(
+  "accepts %s count zero and cap, rejects malformed columns and overflows with bounded receipts", async (kind, cap) => {
+    const headers = { ...auth, "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": kind };
+    const date = "2001-02-03T01:00:00.000+05:30";
+    const end = "2001-02-03T02:00:00.000+05:30";
+    const value = kind === "sleep" ? "快速动眼睡眠" : kind === "stand" ? "站立" : "43.000000";
+    const payload = (n: number, start = date) => columnBody(kind, Array(n).fill(start),
+      Array(n).fill(value), kind === "sleep" ? Array(n).fill(end) : undefined);
+    const get = () => bindings.DB.prepare("SELECT * FROM daily_metrics").first();
+    const post = async (body: object, error: string | null, count: number | null, reasons: object | null, status = 200) => {
+      const response = await ingest(body, headers);
+      expect(response.status).toBe(status);
+      const result = await response.json();
+      if (error) expect(result).toEqual({ ok: false, error });
+      else expect(result).toMatchObject({ ok: true });
+      const id = response.headers.get("X-Sync-Receipt-Id");
+      const receipt = await (await req(`/api/sync-status?id=${id}`, { headers: auth })).json<{ attempts: object[] }>();
+      expect(receipt.attempts).toEqual([expect.objectContaining({
+        source: "shortcut_watch", segment: kind, http_status: status, error_code: error, received: count,
+        dropped: error ? count : 0, drop_reasons: reasons,
+        ...(error || count === 0 ? { parsed: 0, written: 0 } : {}),
+      })]);
+    };
+    await post(payload(0), null, 0, {});
+    await post({ ...payload(0), count: "0" }, null, 0, {});
+    for (const n of [cap - 1, cap]) {
+      const body = payload(n);
+      expect(new TextEncoder().encode(JSON.stringify(body)).byteLength).toBeLessThan(256 * 1024);
+      await post(body, null, n, {});
+    }
+    const row = await get();
+    expect(row).not.toBeNull();
+    for (const count of [cap + 1, cap + 2, 2 ** 40]) {
+      await post({ ...payload(0), count }, "invalid_payload", count, { sample_cap_reached: count });
+    }
+    // Reject before window filtering, including when the entire prefix is outside.
+    await post(payload(cap + 1, "2001-02-02T17:00:00.000+05:30"), "invalid_payload", cap + 1,
+      { sample_cap_reached: cap + 1 });
+    for (const body of [
+      { ...payload(2), start: date }, { ...payload(2), value },
+      { ...payload(2), start: date, value }, { ...payload(2), start: date, value: `\n${value}` },
+      { ...payload(1), start: "2001-02-30T01:00:00.000Z" }, { ...payload(1), start: "2001-02-03T01:00:00Z" },
+      { ...payload(1), value: `${value}\r` }, { ...payload(1), value: "synthetic|private" },
+      { ...payload(1), value: ["synthetic-private"] }, { ...payload(1), value: null },
+      { ...payload(1), extra: "synthetic-private" }, { ...payload(0), start: date },
+    ]) await post(body, "invalid_payload", body.count, { column_mismatch: body.count });
+    for (const count of ["1.001", "1,50", "1e3", "-1", " 1", "01", "", null, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await post({ ...payload(1), count }, "invalid_payload", null, null);
+    }
+    for (const suffix of ["\nsteps|2001-02-03|1", `\nwatch_columns_v1|${kind}`, "\nwatch_window|2001-02-09"]) {
+      const body = payload(1);
+      await post({ ...body, lines: body.lines + suffix }, "invalid_payload", null, null, 400);
+    }
+    await post({ ...payload(1), lines: payload(1).lines.replace("_v1", "_v2") }, "invalid_payload", null, null, 400);
+    expect(await get()).toEqual(row);
+
+    const next = await ingest({ lines: `watch_window|2001-02-09\nweight_kg|${sample}|42` },
+      { ...headers, "X-Sync-Segment": "weight_kg" });
+    expect(next.status).toBe(200);
+    expect(await next.json()).toMatchObject({ ok: true, written: 1 });
+    expect(await get()).toMatchObject({ weight_kg: 42 });
+  },
+);
+
+it("authenticates column requests and keeps a business rejection out of forwarding", async () => {
+  const body = JSON.stringify({ ...columnBody("hrv", [], []), count: 1501 });
+  const headers = { ...auth, "content-type": "application/json", "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": "hrv" };
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+  const ctx = createExecutionContext();
+  const rejected = await req("/ingest", { method: "POST", headers, body },
+    { WEBHOOK_FORWARD_URL: "https://hook.example/" }, ctx);
+  expect(rejected.status).toBe(200);
+  expect(await rejected.json()).toEqual({ ok: false, error: "invalid_payload" });
+  await waitOnExecutionContext(ctx);
+  expect(send).not.toHaveBeenCalled();
+  const denied = await req("/ingest", { method: "POST", headers: { ...headers, authorization: "Bearer wrong" }, body });
+  expect(denied.status).toBe(401);
+  expect(denied.headers.has("X-Sync-Receipt-Id")).toBe(false);
+});
