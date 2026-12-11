@@ -1,0 +1,3 @@
+[mcp_servers.apple-health]
+url = "https://health.example.com/mcp"
+bearer_token_env_var = "HEALTH_MCP_TOKEN"

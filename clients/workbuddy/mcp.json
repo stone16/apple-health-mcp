@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "apple-health": {
+      "type": "streamableHttp",
+      "url": "${HEALTH_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${HEALTH_MCP_TOKEN}"
+      },
+      "timeout": 30000
+    }
+  }
+}

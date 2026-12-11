@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "apple-health": {
+      "type": "streamable-http",
+      "enabled": true,
+      "url": "https://health.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${HEALTH_MCP_TOKEN}"
+      }
+    }
+  }
+}

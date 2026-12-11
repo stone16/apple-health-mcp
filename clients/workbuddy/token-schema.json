@@ -1,0 +1,22 @@
+{
+  "title": "连接 Apple Health MCP",
+  "title_en": "Connect Apple Health MCP",
+  "description": "只连接您自己的 HTTPS Worker。WorkBuddy 将凭证保存在本机，并在连接时注入。",
+  "description_en": "Connect only to your own HTTPS Worker. WorkBuddy stores your credentials locally and injects them when it connects.",
+  "docUrl": "https://github.com/stone16/apple-health-mcp#deploy",
+  "fields": [
+    {
+      "key": "HEALTH_MCP_URL",
+      "label": "Worker MCP URL",
+      "type": "text",
+      "required": true,
+      "placeholder": "https://health.example.com/mcp"
+    },
+    {
+      "key": "HEALTH_MCP_TOKEN",
+      "label": "Worker API token",
+      "type": "password",
+      "required": true
+    }
+  ]
+}

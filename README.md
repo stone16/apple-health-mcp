@@ -76,6 +76,8 @@ plutil -lint unsigned-watch.shortcut
 shortcuts sign --mode anyone -i unsigned-watch.shortcut -o Apple-Health-Sync-Watch.shortcut
 ```
 
+For release packages, follow the [public Shortcut signing and audit guide](shortcut/PUBLIC_RELEASE.md).
+
 Import the signed file on the iPhone. Fill in the two import questions once.
 
 1. Enter your direct HTTPS Worker URL ending in `/ingest`, with no query,
@@ -275,22 +277,15 @@ Overlapping Watch runs cannot be attributed to a specific run from the list.
 For HTTP acceptance tests, capture each response's `X-Sync-Receipt-Id` for exact
 request attribution. See [remote acceptance](shortcut/WATCH_ACCEPTANCE.md).
 
-## Client compatibility
+## Connect an AI client
 
-- **Local native Bearer**. Codex supports `bearer_token_env_var` or
-  `http_headers_helper`. Claude Code supports headers and `headersHelper`.
-  Use a local secret source instead of committing a credential.
-  [Codex MCP settings](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
-  · [Claude Code MCP settings](https://code.claude.com/docs/en/mcp)
-- **Cloud connectors**. Claude documents custom request headers, but the
-  connection is made by the cloud service. Keep your personal instance token
-  in local clients. ChatGPT public remote MCP submission does not accept
-  fixed Bearer tokens or custom server headers. Private ChatGPT web setup
-  with static Bearer is unverified. This Worker uses bearer authentication.
-  [Claude custom connectors](https://claude.com/docs/connectors/custom/add-unlisted)
-  · [ChatGPT plugin authentication](https://developers.openai.com/plugins/deploy/submission#authentication-limitations)
-- **Other clients**. Use the authenticated REST routes directly or a bridge
-  you operate that adds the bearer header and supports Streamable HTTP.
+See the [client setup guide](clients/README.md) for Claude Code, Codex, Cursor,
+Orca, Antigravity, WorkBuddy, MiniMax Code and ChatGPT. ChatGPT web custom MCP
+does not accept this Worker’s static Bearer credential. The guide includes an
+optional private read-only GPT Action template.
+
+Install the [Apple Health analysis Skill](skills/apple-health-analysis/SKILL.md)
+to interpret dates, units, missing values and trends.
 
 ## Local verification
 

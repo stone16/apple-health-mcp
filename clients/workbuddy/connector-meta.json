@@ -1,0 +1,20 @@
+{
+  "name": "Apple Health MCP",
+  "name_en": "Apple Health MCP",
+  "description": "连接由您自己托管的 Apple Health MCP。",
+  "description_zh": "连接由您自己托管的 Apple Health MCP。",
+  "description_en": "Connect to your self-hosted Apple Health MCP.",
+  "source": "apple-health-mcp",
+  "type": "mcp",
+  "auth_mode": "token",
+  "minWorkbuddyVersion": "4.23.0",
+  "version": "1.0.0",
+  "examples_zh": [
+    "总结过去七天有记录的日均步数",
+    "比较最近两个七天窗口的睡眠时间"
+  ],
+  "examples_en": [
+    "Summarize steps over the last seven days",
+    "Compare sleep in the last two seven-day windows"
+  ]
+}
