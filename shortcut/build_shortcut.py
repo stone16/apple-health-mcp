@@ -77,11 +77,13 @@ def health_filter(kind, days):
 BASE_METRICS = (("steps", "Steps", "count"), ("distance_km", "Walking + Running Distance", "km"))
 WATCH_SEGMENTS = (
     ("base", BASE_METRICS),
-    ("activity", (("active_kcal", "Active Calories", "kcal"), ("exercise_min", "Exercise Time", "min"))),
+    ("active_kcal", (("active_kcal", "Active Calories", "kcal"),)),
+    ("exercise_min", (("exercise_min", "Exercise Time", "min"),)),
     ("rhr", (("resting_hr_sample", "Resting Heart Rate", "count/min"),)),
     ("hrv", (("hrv_ms_sample", "Heart Rate Variability", "ms"),)),
     ("stand", (("stand", "Stand Hour", None),)),
     ("sleep", (("sleep", "Sleep", None),)),
+    ("weight_kg", (("weight_kg", "Weight", "kg"),)),
 )
 
 
@@ -118,11 +120,14 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
             WFDateFormatStyle="Custom", WFDateFormat=pattern)
         return output(name, "Formatted Date")
 
-    def post(lines, response_name):
+    def post(lines, response_name, source, segment):
+        headers = {"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")}
+        if fixture is None:
+            headers.update({"X-Sync-Source": text(source), "X-Sync-Segment": text(segment)})
         add("downloadurl", response_name, WFURL=text(output("endpoint", "Text")), WFHTTPMethod="POST",
             WFHTTPBodyType="JSON", WFHTTPHeaders=dictionary(
                 Authorization=text("Bearer ", output("token", "Text")),
-                **{"Content-Type": text("application/json"), "User-Agent": text("apple-health-mcp-shortcut/1.0")},
+                **headers,
             ),
             WFJSONValues=dictionary(lines=text(lines)))
 
@@ -160,7 +165,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
             pattern = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" if raw else "yyyy-MM-dd"
             start = format_date(f"{metric}-start", property_ref("Start Date"), pattern)
             value = property_ref("Value")
-            if metric.endswith("_sample"):
+            if metric.endswith("_sample") or metric == "weight_kg":
                 add("format.number", f"{metric}-quantity", WFNumber=attachment(value),
                     WFNumberFormatDecimalPlaces=6)
                 value = output(f"{metric}-quantity", "Formatted Number")
@@ -176,12 +181,7 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
             add("repeat.each", GroupingIdentifier=group, WFControlFlowMode=2)
         add("text.combine", f"{key}-lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
             WFTextSeparator="New Lines")
-        response_name = f"{key}-response"
-        post(output(f"{key}-lines", "Combined Text"), response_name)
-        ok = response_field(response_name, "ok", f"{key}-ok")
-        add("gettext", f"{key}-ok-text", WFTextActionText=text(ok))
-        stop_unless_valid(f"{key}-write-guard", output(f"{key}-ok-text", "Text"), 5,
-                          WFConditionalActionString=text("1"))
+        post(output(f"{key}-lines", "Combined Text"), f"{key}-response", "shortcut_watch", key)
 
     add("gettext", "endpoint", WFTextActionText=text(fixture_url if fixture is not None else ENDPOINT))
     add("gettext", "token", WFTextActionText=text(FIXTURE_TOKEN if fixture is not None else TOKEN_PLACEHOLDER))
@@ -245,7 +245,8 @@ def build(with_sleep=False, *, watch=False, fixture=None, fixture_url=None):
 
         add("text.combine", "lines", text=attachment({"Type": "Variable", "VariableName": "Lines"}),
             WFTextSeparator="New Lines")
-        post(output("lines", "Combined Text"), "response")
+        post(output("lines", "Combined Text"), "response",
+             "shortcut_sleep" if with_sleep else "shortcut_base", "all" if with_sleep else "base")
         if fixture is not None:
             written = response_field("response", "written", "written")
             summary = text("讀到步數樣本條數：", output("steps-count", "Count"),

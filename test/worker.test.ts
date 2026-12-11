@@ -1,7 +1,7 @@
 import { applyD1Migrations, createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { watchFields, type Env } from "../src/db";
+import { fields, today, watchFields, type Env } from "../src/db";
 import { parseIngest } from "../src/ingest";
 import shortcutTokens from "./shortcut-token-cases.json";
 
@@ -24,16 +24,19 @@ beforeAll(async () => {
   await applyD1Migrations(bindings.DB, env.MIGRATIONS);
   await (env.SCHEMA_DB as D1Database).exec((env.SCHEMA as string).replace(/\s+/g, " ").trim());
 });
-beforeEach(async () => { await bindings.DB.exec("DELETE FROM daily_metrics"); });
+beforeEach(async () => {
+  await bindings.DB.exec("DELETE FROM daily_metrics");
+  await bindings.DB.exec("DELETE FROM sync_receipts");
+});
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 it("creates the same sqlite_master from source schema and repeatable migrations", async () => {
   const catalog = (db: D1Database) => db.prepare(
-    "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name = 'daily_metrics' ORDER BY name",
+    "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name IN ('daily_metrics', 'sync_receipts') ORDER BY name",
   ).all();
   const schema = (await catalog(env.SCHEMA_DB)).results;
   const migration = (await catalog(bindings.DB)).results;
-  expect(migration).toHaveLength(2);
+  expect(migration).toHaveLength(4);
   const normalize = (rows: typeof migration) => rows.map(row => ({ ...row, sql: String(row.sql).replace(/\s+/g, " ").replace(/\s*([,()])\s*/g, "$1") }));
   expect(normalize(migration)).toEqual(normalize(schema));
 });
@@ -388,10 +391,15 @@ it("upgrades an independent 0001 database without rewriting any legacy column", 
   const get = () => db.prepare("SELECT * FROM daily_metrics").first();
   const legacyRow = await get();
   expect(Object.keys(legacyRow!)).toHaveLength(9);
-  await applyD1Migrations(db, env.MIGRATIONS);
-  await applyD1Migrations(db, env.MIGRATIONS);
+  await applyD1Migrations(db, env.MIGRATIONS.slice(0, 2));
   expect(await get()).toEqual({ ...legacyRow, ...Object.fromEntries(watchFields.map(field => [field, null])) });
-  expect(await db.prepare("SELECT count(*) AS count FROM d1_migrations").first("count")).toBe(2);
+  await db.prepare(`UPDATE daily_metrics SET ${watchFields.map(field => field + " = ?").join(", ")} WHERE date = ?`)
+    .bind(...watchFields.map((_, index) => index), sample).run();
+  const watchRow = await get();
+  await applyD1Migrations(db, env.MIGRATIONS);
+  await applyD1Migrations(db, env.MIGRATIONS);
+  expect(await get()).toEqual(watchRow);
+  expect(await db.prepare("SELECT count(*) AS count FROM d1_migrations").first("count")).toBe(3);
 });
 
 it("exposes all Watch columns over REST and preserves sparse zeroes and replay timestamps", async () => {
@@ -445,7 +453,7 @@ it("applies the seven-day Watch window, deduplicates wall-clock Stand hours and 
   const get = async () => (await bindings.DB.prepare("SELECT * FROM daily_metrics ORDER BY date").all()).results;
   const rows = await get();
   expect(rows).toEqual([
-    expect.objectContaining({ date: "2025-10-31", steps: null, active_kcal: 1234, exercise_min: 20 }),
+    expect.objectContaining({ date: "2025-10-31", steps: null, active_kcal: 1.234, exercise_min: 20 }),
     expect.objectContaining({ date: "2025-11-02", stand_hours: 2, resting_hr: 57, hrv_ms: 44 }),
     expect.objectContaining({ date: "2025-11-03", stand_hours: 0, hrv_ms: 1234.25 }),
     expect.objectContaining({ date: "2025-11-05", stand_hours: null, hrv_ms: 0.125 }),
@@ -519,4 +527,221 @@ it("reads HAE Watch day metrics, accepts explicit sleep zeros and skips unknown 
   expect(await (await ingest({ data: { metrics: [metric("Heart Rate Variability (SDNN)", "ms", 0)] } })).json())
     .toEqual({ ok: true, written: 1, warnings: [] });
   expect(await bindings.DB.prepare("SELECT hrv_ms FROM daily_metrics").first("hrv_ms")).toBe(0);
+});
+
+const attempt = async (response: Response) => {
+  const id = response.headers.get("X-Sync-Receipt-Id");
+  expect(id).toMatch(/^[0-9a-f-]{36}$/);
+  const status = await req(`/api/sync-status?id=${id}`, { headers: auth });
+  expect(status.headers.get("Cache-Control")).toBe("no-store");
+  const { attempts } = await status.json();
+  expect(attempts).toHaveLength(1);
+  expect(String(attempts[0].id)).toBe(id);
+  return attempts[0];
+};
+
+it("runs eight localized Watch segments through isolated workerd at a shared UTC/Singapore tomorrow", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2099-01-07T10:00:00Z"));
+  expect(today()).toBe(today("Asia/Singapore"));
+  const date = "2099-01-08";
+  const db = bindings.DB;
+  const marker = `sync-acceptance-${crypto.randomUUID()}`;
+  const earlier = await ingest({ date: sample, notes: "old row", vo2_max: 49 });
+  const business = async () => (await db.prepare("SELECT * FROM daily_metrics WHERE date != ? ORDER BY date").bind(date).all()).results;
+  const baseline = await business();
+  expect(await db.prepare("SELECT date FROM daily_metrics WHERE notes = ?").bind(marker).first()).toBeNull();
+  const upload = (segment: string, ...lines: string[]) => ingest(
+    { lines: [`watch_window|${date}`, ...lines].join("\n") },
+    { ...auth, "X-Sync-Source": "shortcut_watch", "X-Sync-Segment": segment },
+  );
+  const get = async () => {
+    const reply = await packet(await rpc("tools/call", { name: "get_daily_metrics", arguments: { date } }));
+    expect(reply.result.isError).not.toBe(true);
+    return JSON.parse(reply.result.content[0].text);
+  };
+  expect(await get()).toBeNull();
+  const stand = (hour: string, label: string) => `stand|${date}T${hour}:00:00+08:00|${label}`;
+  const sleep = (start: string, end: string, label: string, startOffset = "+08:00", endOffset = "+08:00") =>
+    `sleep|${date}T${start}:00${startOffset}|${date}T${end}:00${endOffset}|${label}|ignored duration`;
+  const segments = [
+    ["base", `steps|${date}|8.123`, `distance_km|${date}|0,123`, `notes|${date}|${marker}`],
+    ["active_kcal", `active_kcal|${date}|1.234,56 千卡`],
+    ["exercise_min", `exercise_min|${date}|20`],
+    ["rhr", `resting_hr_sample|${date}T01:00:00+08:00|60 次/分`, `resting_hr_sample|${date}T02:00:00+08:00|54 bpm`],
+    ["hrv", `hrv_ms_sample|${date}T01:00:00+08:00|0.125000 毫秒`],
+    ["stand", stand("06", "站立"), stand("07", "Stood"), stand("08", "静息"), stand("09", "閒置"), stand("10", "静止")],
+    ["sleep", sleep("00:00", "01:00", "臥牀時間"), sleep("01:00", "02:00", "深層睡眠"),
+      sleep("02:00", "03:00", "核心睡眠"), sleep("03:00", "04:00", "快速動眼期"),
+      sleep("04:00", "05:00", "清醒時間"), sleep("07:00", "08:00", "Asleep"),
+      sleep("08:00", "10:00", "睡眠时间", "+08:00", "+09:00")],
+    ["weight_kg", `weight_kg|${date}|68.125`],
+  ];
+  const ids: string[] = [];
+  for (const [segment, ...lines] of segments) {
+    const response = await upload(segment, ...lines);
+    expect(await response.json()).toEqual({ ok: true, written: 1, warnings: [] });
+    const receipt = await attempt(response);
+    ids.push(receipt.id);
+    expect(receipt).toMatchObject({ source: "shortcut_watch", segment, received: lines.length,
+      parsed: 1, written: 1, dropped: 0, drop_reasons: {}, received_at: "2099-01-07T10:00:00.000Z" });
+  }
+  const expected = { date, steps: 8123, distance_km: 0.123,
+    active_kcal: 1234.56, exercise_min: 20, resting_hr: 57, hrv_ms: 0.125, stand_hours: 2,
+    sleep_hours: 5, sleep_deep_hours: 1, sleep_rem_hours: 1, sleep_core_hours: 1, sleep_awake_hours: 1,
+    weight_kg: 68.125, sleep_raw: "{\"method\":\"interval_union\"}", vo2_max: null, notes: marker,
+    updated_at: "2099-01-07T10:00:00.000Z" };
+  expect(await get()).toEqual(expected);
+  const empty = await upload("weight_kg");
+  expect(await attempt(empty)).toMatchObject({ received: 0, parsed: 0, written: 0, dropped: 0 });
+  const repeat = await upload("weight_kg", segments[7][1]);
+  expect(await repeat.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await attempt(repeat)).toMatchObject({ received: 1, parsed: 1, written: 0, dropped: 0 });
+  const tooFar = await ingest({ date: "2099-01-09", steps: 1 });
+  expect(tooFar.status).toBe(400);
+  for (const response of [empty, repeat, tooFar]) ids.push((await attempt(response)).id);
+  expect(await business()).toEqual(baseline);
+  const result = await db.prepare(`DELETE FROM daily_metrics WHERE date = ?
+    AND ${fields.map(field => field + " IS ?").join(" AND ")} AND updated_at IS ?`)
+    .bind(date, ...fields.map(field => expected[field]), expected.updated_at).run();
+  expect(result.meta.changes).toBe(1);
+  expect(await get()).toBeNull();
+  const deleted = await db.batch(ids.map(id => db.prepare("DELETE FROM sync_receipts WHERE id = ?").bind(id)));
+  expect(deleted.every(row => row.meta.changes === 1)).toBe(true);
+  for (const id of ids) {
+    expect((await (await req(`/api/sync-status?id=${id}`, { headers: auth })).json()).attempts).toEqual([]);
+  }
+  expect(await attempt(earlier)).toMatchObject({ written: 1 });
+  expect(await business()).toEqual(baseline);
+});
+
+it("counts dropped input once and preserves old sleep and unrelated metrics", async () => {
+  await ingest({ date: sample, sleep_hours: 7, sleep_deep_hours: 2, hrv_ms: 4 });
+  const response = await ingest({ lines: [
+    `watch_window|${sample}`, `steps|${sample}|1,234.56`, `weight_kg|${sample}|6 8,125`,
+    `weight_kg|${sample}|68,125`, `active_kcal|${sample}|123 大卡`,
+    `hrv_ms_sample|${sample}T00:00:00Z|4 s`, `stand|${sample}T00:00:00Z|Mystery`,
+    `stand|${sample}T01:00:00Z|站立`,
+    `sleep|${sample}T02:00:00Z|${sample}T03:00:00Z|深度睡眠|`,
+    `sleep|${sample}T03:00:00Z|${sample}T04:00:00Z|Mystery|`,
+    "steps|2001-01-01|5",
+  ].join("\n") });
+  expect(response.status).toBe(200);
+  expect(await attempt(response)).toMatchObject({ received: 10, parsed: 1, written: 1, dropped: 8,
+    drop_reasons: { invalid_value: 2, unknown_watch_unit: 1, unknown_stand_value: 2,
+      unknown_sleep_stage: 2, outside_window: 1 } });
+  expect(await bindings.DB.prepare("SELECT * FROM daily_metrics").first()).toMatchObject({
+    date: sample, steps: null, weight_kg: 68.125, active_kcal: 123,
+    sleep_hours: 7, sleep_deep_hours: 2, hrv_ms: 4, stand_hours: null,
+  });
+  expect((await ingest({ date: sample, weight_kg: "68,125" })).status).toBe(400);
+});
+
+it("records authenticated failure classes without exposing client metadata", async () => {
+  const bait = "private-input-2099-03-04";
+  const headers = { ...auth, "X-Sync-Source": bait, "X-Sync-Segment": bait, "X-Sync-Run-Id": bait,
+    "X-Forwarded-For": "192.0.2.103", "User-Agent": bait };
+  const submit = (body: string, overrides?: Partial<Env>, type = "application/json", authorized = true) =>
+    req("/ingest", { method: "POST", body, headers: { ...headers, "Content-Type": type,
+      ...(!authorized && { authorization: "" }) } }, overrides);
+  for (const [response, http_status, error_code, received, parsed, dropped] of [
+    [await submit(bait), 400, "invalid_json", null, 0, null],
+    [await req("/ingest", { method: "POST", headers: { ...headers, "Content-Type": "text/plain" },
+      body: new Uint8Array([0xff]) }), 400, "invalid_body", null, 0, null],
+    [await ingest({ date: sample, steps: -1, notes: bait }), 400, "invalid_payload", 1, 0, 1],
+    [await submit(bait.repeat(20000)), 413, "body_too_large", null, 0, null],
+    [await submit(bait, undefined, "application/xml"), 415, "unsupported_content_type", null, 0, null],
+    [await submit(JSON.stringify({ date: sample, steps: 42 }), { DB: {
+      prepare: bindings.DB.prepare.bind(bindings.DB),
+      batch: (statements: D1PreparedStatement[]) => statements.length === 1
+        ? Promise.reject(new Error(bait)) : bindings.DB.batch(statements),
+    } as D1Database }), 500, "internal_error", 1, 1, 1],
+  ] as const) {
+    expect(response.status).toBe(http_status);
+    const item = await attempt(response);
+    expect(item).toMatchObject({ http_status, error_code, received, parsed, dropped, written: 0,
+      source: "unknown", segment: "unknown" });
+    for (const forbidden of [bait, sample, bindings.API_TOKEN, "192.0.2.103"]) {
+      expect(JSON.stringify(item)).not.toContain(forbidden);
+    }
+  }
+  for (const response of [await submit(bait, undefined, "application/json", false),
+    await submit(bait, { API_TOKEN: undefined })]) {
+    expect(response.headers.has("X-Sync-Receipt-Id")).toBe(false);
+  }
+  expect((await req("/api/sync-status")).status).toBe(401);
+  const list = await (await req("/api/sync-status", { headers: auth })).json();
+  expect(list.attempts).toHaveLength(6);
+  expect((await req("/api/sync-status?id=1%20OR%201", { headers: auth })).status).toBe(400);
+});
+
+it("keeps committed business writes independent of receipt failure", async () => {
+  const db = env.NO_RECEIPTS_DB as D1Database;
+  await applyD1Migrations(db, env.MIGRATIONS.slice(0, 2));
+  const response = await req("/ingest", {
+    method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ date: "2001-09-09", steps: 11 }),
+  }, { DB: db });
+  expect(await response.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(response.headers.has("X-Sync-Receipt-Id")).toBe(false);
+  expect(await db.prepare("SELECT steps FROM daily_metrics WHERE date = ?").bind("2001-09-09").first("steps")).toBe(11);
+});
+
+it("hides expired receipts at read time and prunes to the newest hard limit", async () => {
+  const response = await ingest({ date: sample, steps: 1 });
+  const id = response.headers.get("X-Sync-Receipt-Id");
+  expect(id).toMatch(/^[0-9a-f-]{36}$/);
+  const db = bindings.DB;
+  await db.prepare("UPDATE sync_receipts SET received_at = ? WHERE id = ?").bind("2001-02-04T00:00:00.000Z", id).run();
+  expect((await (await req(`/api/sync-status?id=${id}`, { headers: auth })).json()).attempts).toEqual([]);
+  await db.prepare(`WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 220)
+    INSERT INTO sync_receipts (id, received_at, source, segment, http_status, received, parsed, written, dropped)
+    SELECT CAST(i AS TEXT), ?, 'unknown', 'unknown', 200, 0, 0, 0, 0 FROM n`).bind(new Date().toISOString()).run();
+  await ingest({ date: sample, steps: 1 });
+  expect(await db.prepare("SELECT COUNT(*) AS n FROM sync_receipts").first("n")).toBe(200);
+  expect((await (await req("/api/sync-status", { headers: auth })).json()).attempts).toHaveLength(20);
+  expect((await req("/api/sync-status?limit=51", { headers: auth })).status).toBe(400);
+});
+
+it.each([
+  ["en", ["Asleep Unspecified", "Asleep Core", "Asleep Deep", "Asleep REM", "Awake", "InBed"]],
+  ["CN", ["睡眠时间", "核心睡眠", "深度睡眠", "快速动眼睡眠", "清醒时间", "卧床时间"]],
+  ["TW", ["睡眠時間", "核心睡眠", "深睡", "快速動眼期", "清醒", "床上時間"]],
+  ["HK", ["睡眠時間", "核心睡眠", "深層睡眠", "快速眼動期", "清醒時間", "臥牀時間"]],
+])("accepts each %s sleep label without treating in-bed as sleep time", async (_locale, labels) => {
+  const at = (hour: number) => `${sample}T0${hour}:00:00+08:00`;
+  const lines = [`watch_window|${sample}`, ...labels.map((label, i) =>
+    `sleep|${at(i)}|${at(i + 1)}|${label}|discarded display duration`)];
+  const response = await ingest({ lines: lines.join("\n") });
+  expect(await response.json()).toEqual({ ok: true, written: 1, warnings: [] });
+  expect(await attempt(response)).toMatchObject({ received: 6, parsed: 1, written: 1, dropped: 0 });
+  expect(await bindings.DB.prepare("SELECT * FROM daily_metrics").first()).toMatchObject({
+    sleep_hours: 4, sleep_core_hours: 1, sleep_deep_hours: 1, sleep_rem_hours: 1, sleep_awake_hours: 1,
+  });
+});
+
+it("validates locale grouping and isolates conflicts between duplicate summaries", async () => {
+  await ingest({ date: sample, steps: 51 });
+  const response = await ingest({ lines: [
+    `watch_window|${sample}`, `steps|${sample}|1,234`, `steps|${sample}|2.345`,
+    "distance_km|2001年2月3日 下午5:25|1.234", "weight_kg|2001/2/3|68,125000",
+    "active_kcal|Feb 3, 2001 at 5:25 PM|1’234.125",
+    `exercise_min|${sample}|1\u202f234,125`, `exercise_min|${sample}|12,34.125`,
+    `hrv_ms_sample|${sample}T01:00:00+0800|1’234.125000`,
+    `hrv_ms_sample|${sample}T01:00:00+08:00|1.234,125000`,
+  ].join("\n") });
+  expect(await response.json()).toMatchObject({ written: 1 });
+  expect(await attempt(response)).toMatchObject({ received: 9, dropped: 3, written: 1,
+    drop_reasons: { conflicting_watch_samples: 2, invalid_value: 1 } });
+  expect(await bindings.DB.prepare("SELECT * FROM daily_metrics").first()).toMatchObject({
+    steps: 51, distance_km: 1.234, weight_kg: 68.125, active_kcal: 1234.125, exercise_min: 1234.125, hrv_ms: 1234.125,
+  });
+  const hae = await ingest({ data: { metrics: [
+    { name: "vo2_max", units: "mL/(kg·min)", data: [{ date: sample, qty: 44 }] },
+    { name: "apple_stand_hour", units: "count", data: [{ date: sample, qty: 6 }] },
+    { name: "heart_rate_variability_sdnn", units: "s", data: [{ date: sample, qty: 5 }] },
+  ] } }, { ...auth, "X-Sync-Source": "hae", "X-Sync-Segment": "all" });
+  expect(await attempt(hae)).toMatchObject({ source: "hae", segment: "all", received: 3, parsed: 1, written: 1,
+    dropped: 2, drop_reasons: { unsupported_metric: 1, unknown_watch_unit: 1 } });
+  expect(await bindings.DB.prepare("SELECT vo2_max FROM daily_metrics").first("vo2_max")).toBe(44);
 });

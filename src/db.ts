@@ -58,10 +58,11 @@ const upsert = `INSERT INTO daily_metrics (date, ${fields.join(", ")}, updated_a
     updated_at = excluded.updated_at
   WHERE ${fields.map(field => `(excluded.${field} IS NOT NULL AND excluded.${field} IS NOT daily_metrics.${field})`).join(" OR ")}`;
 
-export async function write(db: D1Database, days: Day[]): Promise<void> {
-  if (!days.length) return;
+export async function write(db: D1Database, days: Day[]): Promise<number> {
+  if (!days.length) return 0;
   const now = new Date().toISOString();
-  await db.batch(days.map(day => db.prepare(upsert).bind(day.date, ...fields.map(field => day[field] ?? null), now)));
+  const results = await db.batch(days.map(day => db.prepare(upsert).bind(day.date, ...fields.map(field => day[field] ?? null), now)));
+  return results.reduce((total, result) => total + result.meta.changes, 0);
 }
 
 export async function windowRows(db: D1Database, end: string, days: number): Promise<Row[]> {

@@ -1,7 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { baseFields, watchFields, today, windowRows, write, type Env } from "./db";
-import { InputError, parseIngest } from "./ingest";
+import { InputError, parseIngest, type IngestTally } from "./ingest";
 import { handleMcp } from "./mcp";
+import { recordReceipt, syncStatus, type ReceiptError } from "./receipts";
 
 const limit = 256 * 1024;
 const encoder = new TextEncoder();
@@ -18,9 +19,7 @@ async function authenticate(request: Request, secret?: string) {
   return error("unauthorized", 401, { "WWW-Authenticate": "Bearer" });
 }
 
-type IngestErrorCode = "unauthorized" | "token_unconfigured" | "invalid_json" | "invalid_payload"
-  | "unsupported_content_type" | "body_too_large" | "invalid_body" | "too_many_days"
-  | "conflicting_values" | "internal_error";
+type IngestErrorCode = ReceiptError | "unauthorized" | "token_unconfigured";
 
 interface IngestDiagnostics {
   contentType: "application/json" | "text/plain" | "missing" | "other";
@@ -31,12 +30,14 @@ interface IngestDiagnostics {
 
 const mediaType = (request: Request) => request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
 
-function ingestErrorCode(cause: unknown): IngestErrorCode {
+function ingestErrorCode(cause: unknown): ReceiptError {
   if (!(cause instanceof InputError)) return "internal_error";
   switch (cause.message) {
     case "body_too_large": return "body_too_large";
-    case "invalid_body": return "invalid_body";
-    case "too_many_days": return "too_many_days";
+    case "invalid_body":
+    case "invalid_json":
+    case "unsupported_content_type":
+    case "too_many_days": return cause.message;
     default: return cause.message.startsWith("conflicting_") ? "conflicting_values" : "invalid_payload";
   }
 }
@@ -76,6 +77,42 @@ async function forward(url: string, written: number) {
   }
 }
 
+async function ingest(request: Request, env: Env, ctx: ExecutionContext, diagnostics?: IngestDiagnostics) {
+  const receivedAt = new Date().toISOString();
+  const tally: IngestTally = { records: null };
+  let parsed = 0;
+  let written = 0;
+  let code: ReceiptError | null = null;
+  let response: Response;
+  try {
+    const contentType = mediaType(request);
+    const { text: body, bytes } = await readBody(request);
+    if (diagnostics) diagnostics.bodyLength = bytes;
+    let input: unknown = body;
+    if (body.trim() && contentType === "application/json") {
+      try { input = JSON.parse(body); } catch { throw new InputError("invalid_json"); }
+      if (typeof input === "string") throw new InputError("invalid_payload");
+    } else if (body.trim() && contentType !== "text/plain") {
+      throw new InputError("unsupported_content_type");
+    }
+    const { days, warnings } = parseIngest(input, tally);
+    parsed = days.length;
+    if (diagnostics) diagnostics.parsedRows = parsed;
+    written = await write(env.DB, days);
+    if (parsed && env.WEBHOOK_FORWARD_URL) ctx.waitUntil(forward(env.WEBHOOK_FORWARD_URL, parsed));
+    response = Response.json({ ok: true, written: parsed, warnings });
+  } catch (cause) {
+    code = ingestErrorCode(cause);
+    if (diagnostics) diagnostics.errorCode = code;
+    const status = code === "internal_error" ? 500 : code === "body_too_large" ? 413
+      : code === "unsupported_content_type" ? 415 : 400;
+    response = error(cause instanceof InputError ? cause.message : code, status);
+  }
+  const id = await recordReceipt(env.DB, request, receivedAt, response.status, code, tally, parsed, written);
+  if (id) response.headers.set("X-Sync-Receipt-Id", id);
+  return response;
+}
+
 async function protectedRoute(request: Request, url: URL, env: Env, ctx: ExecutionContext, diagnostics?: IngestDiagnostics) {
   const denied = await authenticate(request, env.API_TOKEN);
   if (denied) {
@@ -89,25 +126,10 @@ async function protectedRoute(request: Request, url: URL, env: Env, ctx: Executi
     return handleMcp(request, env);
   }
   if (request.method === "POST" && url.pathname === "/ingest") {
-    const contentType = mediaType(request);
-    const { text: body, bytes } = await readBody(request);
-    if (diagnostics) diagnostics.bodyLength = bytes;
-    const reject = (code: IngestErrorCode, status: number) => {
-      if (diagnostics) diagnostics.errorCode = code;
-      return error(code, status);
-    };
-    let input: unknown = body;
-    if (body.trim() && contentType === "application/json") {
-      try { input = JSON.parse(body); } catch { return reject("invalid_json", 400); }
-      if (typeof input === "string") return reject("invalid_payload", 400);
-    } else if (body.trim() && contentType !== "text/plain") {
-      return reject("unsupported_content_type", 415);
-    }
-    const { days, warnings } = parseIngest(input);
-    if (diagnostics) diagnostics.parsedRows = days.length;
-    await write(env.DB, days);
-    if (days.length && env.WEBHOOK_FORWARD_URL) ctx.waitUntil(forward(env.WEBHOOK_FORWARD_URL, days.length));
-    return Response.json({ ok: true, written: days.length, warnings });
+    return ingest(request, env, ctx, diagnostics);
+  }
+  if (request.method === "GET" && url.pathname === "/api/sync-status") {
+    return syncStatus(env.DB, url.searchParams);
   }
   if (request.method === "GET" && ["/api/latest.json", "/api/latest.md"].includes(url.pathname)) {
     const raw = url.searchParams.get("days") ?? "7";

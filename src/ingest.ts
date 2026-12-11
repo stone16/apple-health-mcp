@@ -4,18 +4,23 @@ export class InputError extends Error {}
 const invalid = () => { throw new InputError("invalid_payload"); };
 const empty = (value: unknown) => value == null || (typeof value === "string" && !value.trim());
 
+type DropReason = "outside_window" | "invalid_value" | "unknown_stand_value" | "unknown_sleep_stage"
+  | "incomplete_sleep_day" | "incomplete_watch_day" | "conflicting_watch_samples" | "unknown_watch_unit"
+  | "unsupported_metric" | "empty_value" | "payload_rejected" | "write_failed";
+export interface IngestTally {
+  records: (DropReason | undefined)[] | null;
+}
+
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new InputError("invalid_payload");
   return value as Record<string, unknown>;
 }
 
-function number(value: unknown, localized = false): number {
+function number(value: unknown): number {
   if (typeof value === "string") {
     const raw = value.trim();
-    value = localized && /^\d{1,3}(?:([,. \u00a0\u202f])\d{3})(?:\1\d{3})*$/.test(raw)
-      ? raw.replace(/[^0-9]/g, "") : (localized ? raw.replace(",", ".") : raw);
-    if (!/^\d+(?:\.\d+)?$/.test(value as string)) return invalid();
-    value = Number(value);
+    if (!/^\d+(?:\.\d+)?$/.test(raw)) return invalid();
+    value = Number(raw);
   }
   if (typeof value !== "number" || !Number.isFinite(value)) return invalid();
   return value;
@@ -41,7 +46,7 @@ const englishMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "
 
 function lineDay(value: string) {
   const date = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(value)
-    ?? /^(\d{4})年(\d{1,2})月(\d{1,2})日[ \u00a0\u202f]?(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.exec(value);
+    ?? /^(\d{4})年(\d{1,2})月(\d{1,2})日(?:[ \u00a0\u202f]?(?:(?:上午|下午)(?:[1-9]|1[0-2])|[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?$/.exec(value);
   const english = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}), (\d{4}) at (?:[1-9]|1[0-2]):[0-5]\d[ \u00a0\u202f](?:AM|PM)$/.exec(value);
   const normalized = date ? [date[1], date[2], date[3]]
     : english ? [english[3], String(englishMonths.indexOf(english[1]) + 1), english[2]] : undefined;
@@ -49,7 +54,19 @@ function lineDay(value: string) {
 }
 
 const hour = 3600000;
-const sleepTags = new Set(["asleep", "asleep unspecified", "unspecified", "core", "deep", "rem"]);
+const standTags = new Map([
+  ["stood", true], ["站立", true],
+  ["idle", false], ["静止", false], ["靜止", false], ["静息", false], ["靜息", false], ["閒置", false],
+]);
+const sleepTags = new Map([
+  ["asleep", "asleep"], ["asleep unspecified", "asleep"], ["unspecified", "asleep"],
+  ["睡眠时间", "asleep"], ["睡眠時間", "asleep"],
+  ["core", "core"], ["asleep core", "core"], ["核心睡眠", "core"],
+  ["deep", "deep"], ["asleep deep", "deep"], ["深度睡眠", "deep"], ["深睡", "deep"], ["深層睡眠", "deep"],
+  ["rem", "rem"], ["asleep rem", "rem"], ["快速动眼睡眠", "rem"], ["快速動眼期", "rem"], ["快速眼動期", "rem"],
+  ["awake", "awake"], ["清醒时间", "awake"], ["清醒", "awake"], ["清醒時間", "awake"],
+  ["in bed", "inbed"], ["inbed", "inbed"], ["卧床时间", "inbed"], ["床上時間", "inbed"], ["臥牀時間", "inbed"],
+]);
 type Range = [number, number];
 const sleepStages = {
   deep: "sleep_deep_hours",
@@ -69,12 +86,35 @@ function unionHours(ranges: Range[]) {
   return total / hour;
 }
 
-// Watch raw quantities are formatted to six decimal places. Accept a locale's
-// decimal mark and optional thousands grouping without mistaking .123 for 123.
-function watchQuantity(raw: string) {
-  const match = /^(\d+|\d{1,3}(?:([,. \u00a0\u202f])\d{3})(?:\2\d{3})*)(?:([,.])(\d{6}))?$/.exec(raw.trim());
-  if (!match || (match[2] && match[2] === match[3])) return invalid();
-  return number(match[1].replace(/\D/g, "") + (match[4] ? "." + match[4] : ""));
+const displayUnits: Partial<Record<Field, readonly string[]>> = {
+  resting_hr: ["count/min", "bpm", "次/分", "次/分钟", "次/分鐘", "次每分", "次每分钟", "次每分鐘"],
+  hrv_ms: ["ms", "毫秒"],
+  active_kcal: ["kcal", "千卡", "大卡"],
+  weight_kg: ["kg"],
+  exercise_min: ["min"],
+  distance_km: ["km"],
+};
+
+function lineQuantity(field: Field, raw: string) {
+  const parts = /^([0-9., '\u2019\u00a0\u202f]+)(.*)$/u.exec(raw.trim());
+  if (!parts) return invalid();
+  const unit = parts[2].trim().toLowerCase();
+  if (unit && !displayUnits[field]?.includes(unit)) throw new InputError("unknown_watch_unit");
+  const value = parts[1].trim();
+  const grouped = /^[1-9]\d{0,2}([., '\u2019\u00a0\u202f])\d{3}(?:\1\d{3})*$/;
+  if (field !== "steps" && field !== "stand_hours") {
+    const decimal = /^(.+)([.,])(\d+)$/.exec(value);
+    if (decimal) {
+      const integer = decimal[1];
+      if (/^\d+$/.test(integer)) return number(integer + "." + decimal[3]);
+      if (grouped.test(integer) && !integer.includes(decimal[2])) {
+        return number(integer.replace(/\D/g, "") + "." + decimal[3]);
+      }
+    }
+  }
+  if (grouped.test(value)) return number(value.replace(/\D/g, ""));
+  if (!/^\d+$/.test(value)) return invalid();
+  return number(value);
 }
 
 const haeWatch = {
@@ -93,100 +133,148 @@ const hae = {
   body_mass: ["weight_kg", { kg: 1, lb: 0.45359237 }],
 } satisfies Record<string, [Field, Record<string, number>]>;
 
-export function parseIngest(input: unknown): { days: Day[]; warnings: string[] } {
+export function parseIngest(input: unknown, tally: IngestTally = { records: null }): { days: Day[]; warnings: string[] } {
   const days = new Map<string, Day>();
   const seen = new Set<string>();
   const warnings = new Set<string>();
-  const incomplete = new Set<string>();
-  const sleep = new Map<string, Range[]>();
-  const stages = new Map<string, Map<Field, Range[]>>();
+  type Stage = { range: Range; tag: string; record: number };
+  const sleep = new Map<string, Stage[]>();
   type RawField = "resting_hr" | "hrv_ms" | "stand_hours";
-  const rawByField = new Map<RawField, Map<string, {
+  type RawDay = {
     samples: Map<number, number>;
     stood: Set<string>;
-    invalid: boolean;
-  }>>();
+    records: number[];
+    failure?: DropReason;
+  };
+  const rawByField = new Map<RawField, Map<string, RawDay>>();
+  const direct = new Map<string, { records: number[]; conflict: boolean }>();
   let window: { start: string; end: string } | undefined;
   let since: ReturnType<typeof timestamp> | undefined;
-  let firstSegmentDay: string | undefined;
 
-  function inWindow(date: string) {
-    return !window || (date >= window.start && date <= window.end);
+  function drop(record: number, reason: DropReason) {
+    tally.records![record] ??= reason;
   }
 
-  function rawSample(field: RawField, dateValue: string, raw: string) {
+  function inWindow(date: string, record: number) {
+    const inside = !window || (date >= window.start && date <= window.end);
+    if (!inside) drop(record, "outside_window");
+    return inside;
+  }
+
+  function validate(field: keyof typeof numericFields, raw: unknown) {
+    const value = number(raw);
+    const [min, max] = numericFields[field];
+    if (value < min || value > max || ((field === "steps" || field === "stand_hours") && !Number.isInteger(value))) return invalid();
+    return value;
+  }
+
+  function rawSample(field: RawField, dateValue: string, raw: string, record: number) {
     const { date, time, clockHour } = timestamp(dateValue);
-    if (!inWindow(date)) return;
+    if (!inWindow(date, record)) return;
+    let value: number | boolean | undefined;
+    if (field === "stand_hours") value = standTags.get(raw.trim().toLowerCase());
+    else value = validate(field, lineQuantity(field, raw));
     seen.add(date);
-    const byDay = rawByField.get(field) ?? new Map();
-    const day = byDay.get(date) ?? { samples: new Map(), stood: new Set(), invalid: false };
+    const byDay = rawByField.get(field) ?? new Map<string, RawDay>();
+    const day: RawDay = byDay.get(date) ?? { samples: new Map(), stood: new Set(), records: [] };
     byDay.set(date, day);
     rawByField.set(field, byDay);
+    day.records.push(record);
     if (field === "stand_hours") {
-      if (raw === "Stood") day.stood.add(clockHour);
-      else if (raw !== "Idle") {
-        day.invalid = true;
-        warnings.add("unknown_stand_value");
+      if (value === true) day.stood.add(clockHour);
+      else if (value === undefined) {
+        day.failure = "unknown_stand_value";
+        warnings.add(day.failure);
       }
-      return;
+    } else if (typeof value === "number") {
+      if (day.samples.has(time) && day.samples.get(time) !== value) {
+        day.failure = "conflicting_watch_samples";
+        warnings.add(day.failure);
+      }
+      day.samples.set(time, value);
     }
-    const value = window ? watchQuantity(raw) : number(raw);
-    if (day.samples.has(time) && day.samples.get(time) !== value) {
-      day.invalid = true;
-      warnings.add("conflicting_watch_samples");
-    }
-    day.samples.set(time, value);
   }
 
-  function set(date: string, field: Field, raw: unknown, localized = false) {
-    if (empty(raw) || !inWindow(date)) return;
-    seen.add(date);
-    let value: string | number;
+  function normalize(field: Field, raw: unknown) {
     if (field === "sleep_raw" || field === "notes") {
       if (typeof raw !== "string" || raw.length > (field === "notes" ? 1000 : 2000)) return invalid();
-      value = raw;
-    } else {
-      value = number(raw, localized);
-      const [min, max] = numericFields[field];
-      if (value < min || value > max || ((field === "steps" || field === "stand_hours") && !Number.isInteger(value))) return invalid();
+      return raw;
     }
+    return validate(field, raw);
+  }
+
+  function set(date: string, field: Field, raw: unknown) {
+    if (empty(raw)) return false;
+    const value = normalize(field, raw);
+    seen.add(date);
     const day = days.get(date) ?? { date };
     if (day[field] !== undefined && day[field] !== value) throw new InputError(`conflicting_${field}_${date}`);
     day[field] = value;
     days.set(date, day);
+    return true;
   }
 
-  function segment(startValue: unknown, endValue: unknown, label: unknown) {
+  function directSample(date: string, field: Field, raw: string, record: number) {
+    if (!inWindow(date, record)) return;
+    if (empty(raw)) {
+      drop(record, "empty_value");
+      return;
+    }
+    const value = normalize(field, field === "notes" || field === "sleep_raw" ? raw : lineQuantity(field, raw));
+    if (!window) {
+      set(date, field, value);
+      return;
+    }
+    const key = date + "|" + field;
+    const group = direct.get(key) ?? { records: [], conflict: false };
+    const day = days.get(date) ?? { date };
+    if (!group.conflict && day[field] !== undefined && day[field] !== value) {
+      group.conflict = true;
+      delete day[field];
+      warnings.add("conflicting_watch_samples");
+    }
+    if (!group.conflict) day[field] = value;
+    seen.add(date);
+    days.set(date, day);
+    group.records.push(record);
+    direct.set(key, group);
+  }
+
+  function segment(startValue: unknown, endValue: unknown, label: unknown, record: number) {
     const start = timestamp(startValue);
     const end = timestamp(endValue);
     if (end.time <= start.time || end.time - start.time > 24 * hour) return invalid();
-    const boundary = new Date(end.wall + 6 * hour);
-    const date = boundary.toISOString().slice(0, 10);
+    const date = new Date(end.wall + 6 * hour).toISOString().slice(0, 10);
     if (!validDate(date)) return invalid();
-    if (!inWindow(date)) return;
-    boundary.setUTCHours(0, 0, 0, 0);
+    if (!inWindow(date, record)) return;
     seen.add(date);
-    if (!firstSegmentDay || date < firstSegmentDay) firstSegmentDay = date;
-    const firstFullBoundary = boundary.getTime() - 6 * hour;
-    const tag = typeof label === "string" ? label.trim().toLowerCase() : "";
-    if (since && firstFullBoundary < since.wall) incomplete.add(date);
-    if (Object.hasOwn(sleepStages, tag)) {
-      const field = sleepStages[tag as keyof typeof sleepStages];
-      const byStage = stages.get(date) ?? new Map<Field, Range[]>();
-      const ranges = byStage.get(field) ?? [];
-      ranges.push([start.time, end.time]);
-      byStage.set(field, ranges);
-      stages.set(date, byStage);
+    const tag = sleepTags.get(typeof label === "string" ? label.trim().toLowerCase() : "") ?? "";
+    const samples = sleep.get(date) ?? [];
+    samples.push({ range: [start.time, end.time], tag, record });
+    sleep.set(date, samples);
+  }
+
+  function setDerived(date: string, values: [Field, number | string | null][], records: number[]) {
+    if (window) {
+      const conflicts = values.filter(([field, value]) => {
+        const existing = days.get(date)?.[field];
+        return direct.get(date + "|" + field)?.conflict || (existing !== undefined && existing !== value);
+      });
+      const invalidTotal = values.some(([field, value]) => field === "sleep_hours" && Number(value) > 24);
+      if (conflicts.length || invalidTotal) {
+        const reason = conflicts.length ? "conflicting_watch_samples" : "invalid_value";
+        for (const record of records) drop(record, reason);
+        for (const [field] of conflicts) {
+          const group = direct.get(date + "|" + field);
+          if (group) for (const record of group.records) drop(record, reason);
+          const day = days.get(date);
+          if (day) delete day[field];
+        }
+        warnings.add(reason);
+        return;
+      }
     }
-    if (tag === "in bed" || tag === "inbed" || tag === "awake") return;
-    if (!sleepTags.has(tag)) {
-      warnings.add("unknown_sleep_stage");
-      incomplete.add(date);
-      return;
-    }
-    const ranges = sleep.get(date) ?? [];
-    ranges.push([start.time, end.time]);
-    sleep.set(date, ranges);
+    for (const [field, value] of values) set(date, field, value);
   }
 
   const root = typeof input === "object" && input !== null && !Array.isArray(input) ? object(input) : {};
@@ -196,6 +284,8 @@ export function parseIngest(input: unknown): { days: Day[]; warnings: string[] }
   }
   if (typeof input === "string") {
     const lines = input.split(/\r?\n/).filter(line => line.trim());
+    const business = lines.filter(line => !line.startsWith("since|") && !line.startsWith("watch_window|"));
+    tally.records = new Array(business.length);
     for (const line of lines.filter(line => line.startsWith("since|"))) {
       if (since) return invalid();
       since = timestamp(line.slice(6).trim());
@@ -205,56 +295,78 @@ export function parseIngest(input: unknown): { days: Day[]; warnings: string[] }
       if (window || !validDate(end)) return invalid();
       window = { start: shift(end, -6), end };
     }
-    for (const line of lines) {
+    for (const [record, line] of business.entries()) {
       const [field, date, ...value] = line.split("|");
-      if (field === "since" || field === "watch_window") continue;
-      if (field === "stand" && value.length === 1) rawSample("stand_hours", date, value[0]);
-      else if ((field === "resting_hr_sample" || field === "hrv_ms_sample") && value.length === 1) {
-        rawSample(field === "resting_hr_sample" ? "resting_hr" : "hrv_ms", date, value[0]);
-      } else if (field === "sleep" && value.length === 3) segment(date, value[0], value[1]);
-      else if (fields.includes(field as Field) && value.length && (field === "notes" || value.length === 1)) {
-        set(lineDay(date), field as Field, value.join("|"), true);
-      } else return invalid();
+      try {
+        if (field === "stand" && value.length === 1) rawSample("stand_hours", date, value[0], record);
+        else if ((field === "resting_hr_sample" || field === "hrv_ms_sample") && value.length === 1) {
+          rawSample(field === "resting_hr_sample" ? "resting_hr" : "hrv_ms", date, value[0], record);
+        } else if (field === "sleep" && value.length === 3) segment(date, value[0], value[1], record);
+        else if (fields.includes(field as Field) && value.length && (field === "notes" || value.length === 1)) {
+          directSample(lineDay(date), field as Field, value.join("|"), record);
+        } else return invalid();
+      } catch (cause) {
+        if (!(cause instanceof InputError)) throw cause;
+        const reason = cause.message === "unknown_watch_unit" ? "unknown_watch_unit" : "invalid_value";
+        drop(record, reason);
+        if (!window) {
+          if (reason === "unknown_watch_unit") return invalid();
+          throw cause;
+        }
+        warnings.add(reason);
+      }
     }
   } else if ("data" in root) {
     const { metrics } = object(root.data);
     if (!Array.isArray(metrics)) return invalid();
-    for (const metric of metrics) {
+    const groups = metrics.map(metric => {
       const { name, units, data } = object(metric);
-      if (typeof name !== "string" || !Array.isArray(data)) return invalid();
+      if (!Array.isArray(data)) return invalid();
+      return { name, units, data };
+    });
+    tally.records = new Array(groups.reduce((total, group) => total + group.data.length, 0));
+    let offset = 0;
+    for (const { name, units, data } of groups) {
+      const start = offset;
+      offset += data.length;
+      if (typeof name !== "string") return invalid();
       const key = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_");
       if (key === "sleep_analysis") {
         if (!["hr", "h", "hours"].includes(String(units).toLowerCase())) return invalid();
-        for (const entry of data) {
+        for (const [i, entry] of data.entries()) {
           const sample = object(entry);
           if ("totalSleep" in sample) {
             const date = sourceDay(sample.date);
-            set(date, "sleep_hours", sample.totalSleep);
+            const hasTotal = set(date, "sleep_hours", sample.totalSleep);
             const stages = Object.fromEntries(["asleep", "core", "deep", "rem", "awake", "inBed"]
               .filter(stage => !empty(sample[stage])).map(stage => [stage, number(sample[stage])]));
-            if (!empty(sample.totalSleep) && Object.keys(stages).length) set(date, "sleep_raw", JSON.stringify(stages));
-            for (const [stage, field] of Object.entries(sleepStages)) set(date, field, stages[stage]);
+            if (hasTotal && Object.keys(stages).length) set(date, "sleep_raw", JSON.stringify(stages));
+            const stageWrites = Object.entries(sleepStages).map(([stage, field]) => set(date, field, stages[stage]));
+            if (!hasTotal && !stageWrites.includes(true)) drop(start + i, "empty_value");
           } else {
-            const start = sample.startDate ?? sample.start ?? sample.date;
-            const end = sample.endDate ?? sample.end;
-            segment(start, end, sample.value);
+            segment(sample.startDate ?? sample.start ?? sample.date, sample.endDate ?? sample.end, sample.value, start + i);
           }
         }
       } else {
         const watchKey = key.replace(/_$/, "");
         const watch = Object.hasOwn(haeWatch, watchKey) ? haeWatch[watchKey as keyof typeof haeWatch] : undefined;
         const metric = watch ?? (Object.hasOwn(hae, key) ? hae[key as keyof typeof hae] : undefined);
-        if (!metric) continue; // HAE's summarized Apple Stand Hour has no defined count semantics.
+        if (!metric) {
+          tally.records.fill("unsupported_metric", start, offset);
+          continue;
+        }
         const [field, conversions]: [Field, Record<string, number>] = metric;
         const unit = String(units).toLowerCase();
         if (!Object.hasOwn(conversions, unit)) {
           if (!watch) return invalid();
           warnings.add("unknown_watch_unit");
+          tally.records.fill("unknown_watch_unit", start, offset);
           continue;
         }
-        for (const entry of data) {
+        for (const [i, entry] of data.entries()) {
           const sample = object(entry);
-          if (!empty(sample.qty)) {
+          if (empty(sample.qty)) drop(start + i, "empty_value");
+          else {
             const value = watch ? number(sample.qty) : Number((number(sample.qty) * conversions[unit]).toPrecision(12));
             set(sourceDay(sample.date), field, value);
           }
@@ -262,41 +374,63 @@ export function parseIngest(input: unknown): { days: Day[]; warnings: string[] }
       }
     }
   } else {
-    const entries = "days" in root ? root.days : Array.isArray(input) ? input : [input];
+    const entries = "days" in root ? root.days : Array.isArray(input) ? input
+      : typeof input === "object" && input !== null ? [input] : undefined;
     if (!Array.isArray(entries)) return invalid();
-    for (const entry of entries) {
+    tally.records = new Array(entries.length);
+    for (const [record, entry] of entries.entries()) {
       const row = object(entry);
       const date = sourceDay(row.date);
       seen.add(date);
-      for (const field of fields) set(date, field, row[field]);
+      const writes = fields.map(field => set(date, field, row[field]));
+      if (!writes.includes(true)) drop(record, "empty_value");
     }
   }
 
-  if (firstSegmentDay && !since && !window) incomplete.add(firstSegmentDay);
-  if (incomplete.size) warnings.add("incomplete_sleep_day");
-  for (const [date, ranges] of sleep) {
-    if (incomplete.has(date)) continue;
-    if (days.get(date)?.sleep_hours !== undefined) return invalid();
-    set(date, "sleep_hours", unionHours(ranges));
-    set(date, "sleep_raw", JSON.stringify({ method: "interval_union" }));
+  const firstSleepDay = [...sleep.keys()].sort()[0];
+  let incompleteSleep = false;
+  for (const [date, samples] of sleep) {
+    const unknown = samples.some(sample => !sample.tag);
+    const edge = since ? Date.parse(date + "T00:00:00Z") - 6 * hour < since.wall : !window && date === firstSleepDay;
+    if (unknown || edge) {
+      if (unknown) warnings.add("unknown_sleep_stage");
+      incompleteSleep = true;
+      for (const { tag, record } of samples) {
+        if (tag !== "inbed") drop(record, unknown ? "unknown_sleep_stage" : "incomplete_sleep_day");
+      }
+      continue;
+    }
+    const asleep = samples.filter(({ tag }) => tag !== "inbed" && tag !== "awake").map(({ range }) => range);
+    const values: [Field, number | string][] = [];
+    if (asleep.length) {
+      if (!window && days.get(date)?.sleep_hours !== undefined) return invalid();
+      values.push(["sleep_hours", unionHours(asleep)], ["sleep_raw", JSON.stringify({ method: "interval_union" })]);
+    }
+    for (const [tag, field] of Object.entries(sleepStages)) {
+      const ranges = samples.filter(sample => sample.tag === tag).map(({ range }) => range);
+      if (ranges.length) values.push([field, unionHours(ranges)]);
+    }
+    setDerived(date, values, samples.filter(sample => sample.tag !== "inbed").map(sample => sample.record));
   }
-  for (const [date, byStage] of stages) {
-    if (incomplete.has(date)) continue;
-    for (const [field, ranges] of byStage) set(date, field, unionHours(ranges));
-  }
+  if (incompleteSleep) warnings.add("incomplete_sleep_day");
   for (const [field, byDay] of rawByField) {
     const firstDay = [...byDay.keys()].sort()[0];
     for (const [date, day] of byDay) {
-      if (since ? timestamp(date + "T00:00:00Z").wall < since.wall : !window && date === firstDay) {
-        warnings.add("incomplete_watch_day");
+      const edge = since ? Date.parse(date + "T00:00:00Z") < since.wall : !window && date === firstDay;
+      if (edge) warnings.add("incomplete_watch_day");
+      const failure = day.failure ?? (edge ? "incomplete_watch_day" : undefined);
+      if (failure) {
+        for (const record of day.records) drop(record, failure);
         continue;
       }
-      if (day.invalid) continue;
       const value = field === "stand_hours" ? day.stood.size
         : mean([...day.samples].sort(([a], [b]) => a - b).map(([, sample]) => sample));
-      set(date, field, value);
+      setDerived(date, [[field, value]], day.records);
     }
   }
+  for (const group of direct.values()) {
+    if (group.conflict) for (const record of group.records) drop(record, "conflicting_watch_samples");
+  }
   if (seen.size > 40) throw new InputError("too_many_days");
-  return { days: [...days.values()], warnings: [...warnings] };
+  return { days: [...days.values()].filter(day => Object.keys(day).length > 1), warnings: [...warnings] };
 }

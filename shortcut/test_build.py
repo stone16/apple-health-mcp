@@ -27,12 +27,13 @@ def references(tree, name):
 
 
 class ShortcutTests(unittest.TestCase):
-    def test_base_and_sleep_plists_match_frozen_bytes(self):
-        for sleep, digest in [
-            (False, "fc545119510250832f8db6793c80c069a36b4a94e5fb71a0a7be746ed478da91"),
-            (True, "9a0aa8bf8b4819b4f56f6decab215a0e5e00ebb7c6a1879e66e49763ca24fb02"),
+    def test_plists_match_frozen_bytes(self):
+        for sleep, watch, digest in [
+            (False, False, "5521b166452c97b1b63d996c78c0f6c5e4488679778ee11d445a2d3bff9fcde1"),
+            (True, False, "593d49073eb20679e8a9ff1e64be52109e10955ccad4cdac4d67f9bf62cd4408"),
+            (False, True, "4677db62ca70338d4db7702a1c70ea2e655a062824260428eb5e7519f0b9e515"),
         ]:
-            self.assertEqual(hashlib.sha256(plistlib.dumps(build(sleep))).hexdigest(), digest)
+            self.assertEqual(hashlib.sha256(plistlib.dumps(build(sleep, watch=watch))).hexdigest(), digest)
 
     def test_release_cli_and_watch_control_flow(self):
         script = Path(__file__).with_name("build_shortcut.py").resolve()
@@ -54,9 +55,9 @@ class ShortcutTests(unittest.TestCase):
 
         expected = [
             [("Steps", "count", "Day"), ("Walking + Running Distance", "km", "Day")],
-            [("Active Calories", "kcal", "Day"), ("Exercise Time", "min", "Day")],
+            [("Active Calories", "kcal", "Day")], [("Exercise Time", "min", "Day")],
             [("Resting Heart Rate", "count/min", None)], [("Heart Rate Variability", "ms", None)],
-            [("Stand Hour", None, None)], [("Sleep", None, None)],
+            [("Stand Hour", None, None)], [("Sleep", None, None)], [("Weight", "kg", "Day")],
         ]
         pending = []
         posts = []
@@ -74,8 +75,8 @@ class ShortcutTests(unittest.TestCase):
                 pending.clear()
                 posts.append(index)
         self.assertEqual(pending, [])
-        self.assertEqual(len(posts), 6)
-        for key, post in zip(("base", "activity", "rhr", "hrv", "stand", "sleep"), posts, strict=True):
+        self.assertEqual(len(posts), 8)
+        for key, post in zip(("base", "active_kcal", "exercise_min", "rhr", "hrv", "stand", "sleep", "weight_kg"), posts, strict=True):
             params = actions[post][1]
             self.assertEqual(params["UUID"], identifier(f"{key}-response"))
             self.assertEqual(actions[post - 1][0], "text.combine")
@@ -83,20 +84,14 @@ class ShortcutTests(unittest.TestCase):
             body, = params["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
             self.assertEqual(body["WFKey"]["Value"]["string"], "lines")
             self.assertEqual(len(references(body["WFValue"], f"{key}-lines")), 1)
-            field, as_text, guard, stop, end = actions[post + 1:post + 6]
-            self.assertEqual([name for name, _ in (field, as_text, guard, stop, end)],
-                             ["getvalueforkey", "gettext", "conditional", "exit", "conditional"])
-            self.assertEqual(field[1]["WFDictionaryKey"]["Value"]["string"], "ok")
-            self.assertEqual(len(references(field[1], f"{key}-response")), 1)
-            self.assertEqual(field[1]["UUID"], identifier(f"{key}-ok"))
-            self.assertEqual(len(references(as_text[1], f"{key}-ok")), 1)
-            self.assertEqual(as_text[1]["UUID"], identifier(f"{key}-ok-text"))
-            self.assertEqual(len(references(guard[1], f"{key}-ok-text")), 1)
-            self.assertEqual(guard[1]["WFCondition"], 5)
-            self.assertEqual(guard[1]["WFConditionalActionString"]["Value"]["string"], "1")
-            self.assertEqual((guard[1]["WFControlFlowMode"], end[1]["WFControlFlowMode"]), (0, 2))
-            self.assertEqual(guard[1]["GroupingIdentifier"], end[1]["GroupingIdentifier"])
-        self.assertEqual(ids.count("conditional"), 16)
+            self.assertFalse(any(references(p, f"{key}-response") for _, p in actions[post + 1:]))
+        self.assertEqual(ids.count("conditional"), 4)
+        self.assertEqual([i for i, name in enumerate(ids) if name == "exit"], [5, 10])
+        self.assertEqual(ids.count("getvalueforkey"), 0)
+        resets = [p for n, p in actions if n == "setvariable"]
+        self.assertEqual(len(resets), 8)
+        for reset in resets:
+            self.assertEqual(len(references(reset, "watch-window")), 1)
 
         current_date, = [p for n, p in actions if n == "date"]
         self.assertEqual(current_date, {
@@ -113,9 +108,9 @@ class ShortcutTests(unittest.TestCase):
             identifier("exercise_min-quantity"): "Ones Place",
         })
         dates = [params["WFDateFormat"] for name, params in actions if name == "format.date"]
-        self.assertEqual(dates.count("yyyy-MM-dd"), 5)
+        self.assertEqual(dates.count("yyyy-MM-dd"), 6)
         self.assertEqual(dates.count("yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"), 5)
-        self.assertEqual([p["WFNumberFormatDecimalPlaces"] for n, p in actions if n == "format.number"], [6, 6])
+        self.assertEqual([p["WFNumberFormatDecimalPlaces"] for n, p in actions if n == "format.number"], [6, 6, 6])
         self.assertNotIn(b"VO2 Max", candidate)
 
     def test_determinism_and_health_fields(self):
@@ -204,15 +199,20 @@ class ShortcutTests(unittest.TestCase):
                 permitted = references(actions[7], "token")
                 posts = [a["WFWorkflowActionParameters"] for a, name in zip(actions, ids, strict=True)
                          if name == "downloadurl"]
-                self.assertEqual(len(posts), 6 if variant == "watch" else 1)
+                self.assertEqual(len(posts), 8 if variant == "watch" else 1)
                 for post in posts:
                     self.assertEqual(post["WFHTTPMethod"], "POST")
                     self.assertEqual(post["WFHTTPBodyType"], "JSON")
                     headers = post["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
                     by_name = {header["WFKey"]["Value"]["string"]: header["WFValue"]["Value"]
                                for header in headers}
-                    self.assertEqual(len(headers), 3)
-                    self.assertEqual(by_name, {
+                    self.assertEqual(len(headers), 5)
+                    self.assertEqual(by_name["X-Sync-Source"]["string"], f"shortcut_{variant}")
+                    segment = next((k for k in ("base", "active_kcal", "exercise_min", "rhr", "hrv", "stand", "sleep", "weight_kg")
+                                    if post["UUID"] == identifier(f"{k}-response")), None)
+                    self.assertEqual(by_name["X-Sync-Segment"]["string"],
+                                     segment if variant == "watch" else "base" if variant == "base" else "all")
+                    self.assertEqual({k: v for k, v in by_name.items() if not k.startswith("X-Sync-")}, {
                         "Authorization": {"string": "Bearer \ufffc", "attachmentsByRange": {
                             "{7, 1}": {"Type": "ActionOutput", "OutputUUID": identifier("token"),
                                        "OutputName": "Text"},
@@ -333,7 +333,11 @@ class ShortcutTests(unittest.TestCase):
             production_post, = by_kind(production, "downloadurl")
             self.assertEqual(fixture_post["WFJSONValues"], production_post["WFJSONValues"])
             self.assertEqual(fixture_post["WFURL"], production_post["WFURL"])
-            self.assertEqual(fixture_post["WFHTTPHeaders"], production_post["WFHTTPHeaders"])
+            header_items = lambda post: post["WFHTTPHeaders"]["Value"]["WFDictionaryFieldValueItems"]
+            self.assertEqual(header_items(fixture_post), [
+                item for item in header_items(production_post)
+                if not item["WFKey"]["Value"]["string"].startswith("X-Sync-")
+            ])
             self.assertEqual(by_kind(actions, "text.match")[1], by_kind(production, "text.match")[1])
         with self.assertRaises(ValueError):
             build(fixture="empty", fixture_url="https://public.example/ingest")

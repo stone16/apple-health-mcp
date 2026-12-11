@@ -101,25 +101,28 @@ duration on your iOS version and language.
 ### Apple Watch
 
 Import Apple-Health-Sync-Watch with the same URL and token settings. It uploads
-steps and distance first, then active calories and exercise minutes, resting
-heart rate, HRV (SDNN), stand hours, and sleep in that order. The iPhone queries
-eight days of samples, or nine for sleep, to buffer the earliest boundary. The Worker
-only writes the seven calendar days ending on the phone's run date. If a
-section's response does not confirm success, the shortcut stops and the earlier
-uploads remain saved.
+eight independent POSTs in order: steps and distance, active calories, exercise
+minutes, resting heart rate, HRV (SDNN), stand hours, sleep, and weight (kg).
+The iPhone queries eight days of samples, or nine for sleep, to buffer the
+earliest boundary. The Worker accepts samples for the seven calendar days ending
+on the phone's run date. HTTP error responses leave later uploads eligible to
+run. An empty query that returns to Shortcuts still sends a control-only POST
+and preserves the stored values.
 
 Stand hours count distinct local clock hours with a Stood sample. Resting heart
 rate and HRV average distinct samples per source-local day. The same instant
 with two different values leaves that metric's day untouched. Sleep uses the
-existing 18:00 cutoff and unions overlapping intervals within each stage.
+existing 18:00 local cutoff and unions intervals using the actual elapsed time
+between offset-bearing timestamps. English and Simplified, Taiwan and Hong Kong
+Traditional Chinese stage and stand labels are supported. An unknown sleep label
+suppresses interval-derived sleep fields for that day and preserves other metrics.
 Different stages may overlap across sources. An omitted stage preserves its
 previous value, including when Health removes a stage from an earlier night.
 
-An empty sample list leaves stored fields intact. The macOS Catalyst Health
-action can show a system **No Samples Found** dialog for a metric with no
-visible data source. Verify how the iPhone handles that case in a background
-automation. Also verify Health permissions, units, locale-specific numbers and
-the earliest day on the iPhone. The Watch Shortcut leaves out VO₂ max while its
+HealthKit errors such as a locked health database, a system **No Samples Found**
+dialog when a metric has no visible source, and DNS, TLS or timeout errors
+can stop the run. Weight goes last because some users have never recorded weight.
+The Watch Shortcut leaves out VO₂ max while its
 ActionKit unit is unverified. Use HAE v2 Day with an explicit mL/kg/min unit, or upload
 `vo2_max` in mL/kg/min on its sampling date via standard JSON. HAE Apple
 Stand Hour summaries are skipped because the aggregate meaning is unverified.
@@ -138,6 +141,9 @@ Only `GET /health` is anonymous and returns `{"ok":true}`. Use
   `since|timestamp` indicates the lower edge of the collection window.
 - `GET /api/latest.json?days=7` and `GET /api/latest.md?days=7` read the same
   calendar window ending today. The default is 7 days and the range is 1–90.
+- `GET /api/sync-status` reads the most recent 20 authenticated ingest receipts.
+  It accepts `limit=1..50`, a known `segment`, or an exact receipt `id` from the
+  ingest response's `X-Sync-Receipt-Id` header. The response is `no-store`.
 - `POST /mcp` serves Streamable HTTP, including legacy stateless initialization
   and modern `server/discover`. Tools are `get_health_summary(days?)`,
   `get_daily_metrics(date)`, `get_trends(days?)` and
@@ -170,6 +176,42 @@ so include the full available collection window each time. The parser skips
 days with unknown stages, days cut off at the start of the window, and the
 first segmented day when no window start is supplied. For historical exports,
 select complete end days. Awake and in-bed segments contribute no sleep time.
+
+### Sync receipts
+
+The Shortcut variants send `X-Sync-Source` (`shortcut_base`, `shortcut_sleep`
+or `shortcut_watch`) and `X-Sync-Segment` (`base`, `all` or the Watch segment).
+Other clients may send `hae` or `rest` as the source. The segment list also
+accepts the legacy `activity` label. Missing or unrecognized values become
+`unknown`. Labels come only from these headers and are informational.
+
+The Worker attempts a receipt after each authenticated `POST /ingest`, including
+rejected bodies and storage failures. Each insertion caps storage at 200 rows
+and removes rows aged seven days or more. The read endpoint excludes expired
+rows even during periods without uploads. Each receipt has a server-generated
+ID, UTC receipt time, source, segment, HTTP status, a fixed error code and counts.
+
+- `received` counts nonblank business lines excluding `watch_window` and
+  `since`, submitted JSON rows, or elements of HAE metric data arrays.
+- `parsed` counts sparse daily rows prepared for writing.
+- `written` counts changed D1 rows. An identical replay changes zero rows.
+  The legacy ingest response still uses `written` for the prepared row count.
+- `dropped` and `drop_reasons` count each skipped input once. Out-of-window
+  rows, empty values and unsupported HAE metrics are intentional omissions.
+  Rejected inputs are counted by fixed reason per record, including each
+  discarded member of a suppressed group. Aggregation, agreeing duplicates
+  and unchanged replays do not count as drops. If input cannot be enumerated,
+  `received`, `dropped` and `drop_reasons` are null.
+
+Receipts omit sample dates, values, raw lines, credentials, IP addresses and
+exceptions. Authentication failures create no receipt. A receipt storage failure
+leaves the ingest result intact.
+
+To verify one device run, pause other syncs, save the latest receipts, run once
+and check the eight new Watch receipts in order. The UUID identifies one request.
+Overlapping Watch runs cannot be attributed to a specific run from the list.
+For HTTP acceptance tests, capture each response's `X-Sync-Receipt-Id` for exact
+request attribution. See [remote acceptance](shortcut/WATCH_ACCEPTANCE.md).
 
 ## Client compatibility
 
