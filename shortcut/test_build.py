@@ -245,7 +245,8 @@ class ShortcutTests(unittest.TestCase):
                                      {"string": default, "attachmentsByRange": {}})
                 self.assertNotIn("ASK_EACH_RUN", list(walk(workflow)))
 
-                url_ok = ["https://worker.example.net:8443/ingest", "https://worker.example.net/ingest"]
+                url_ok = ["https://worker.example.net:8443/ingest", "https://worker.example.net/ingest",
+                          "https://apple-health-mcp-hosted.example.workers.dev/ingest"]
                 url_bad = ["", ENDPOINT, "https://your-worker.example:443/ingest",
                            "http://worker.example.net/ingest", "https://worker.example.net/ingest?x=1",
                            "https://worker.example.net/ingest#fragment", "https://worker.example.net/ingest\n",

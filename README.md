@@ -8,25 +8,30 @@ free plan limits. One instance shares one data store and one bearer credential.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/stone16/apple-health-mcp)
 
-The button is a deployment candidate. Cloudflare requires a public source
-repository for this flow. After publication, the expected setup is to provision
-the D1 binding, supply `API_TOKEN` as a secret and accept the detected
-`npm run deploy` command. The button's live provisioning still needs verification.
-See the [Cloudflare deployment button documentation](https://developers.cloudflare.com/workers/platform/deploy-buttons/).
+The button uses the root config for a single-tenant deployment. Cloudflare
+requires a public source repository. Its setup is expected to provision D1,
+write the new database ID into the root config, prompt for `API_TOKEN` and
+detect `npm run deploy`. That command preflights the provisioned database
+and migrates by binding name (`DB`). While the source is private, validation
+is limited to local migrations and dry-runs. Live provisioning and secret
+setup still need verification. [Cloudflare deployment button documentation](https://developers.cloudflare.com/workers/platform/deploy-buttons/)
+
+The separate [anonymous hosted Worker](HOSTED.md) is available for local testing.
 
 ### CLI setup
 
 Install Node.js 22 or newer and run `npm ci`. In a clone, use a private,
 ignored copy of the deployment config. Create an empty D1 database once and
 copy its returned `database_id` into the existing `DB` entry in that copy.
+Set `account_id` in that copy or supply `CLOUDFLARE_ACCOUNT_ID` in the shell
+for the account that owns this database.
 Use a unique Worker and database name if your account already has those names.
 
 ```sh
 cp wrangler.jsonc wrangler.local.jsonc
 npx wrangler d1 create apple-health-mcp
 # Set database_id in wrangler.local.jsonc before running the next commands.
-npx wrangler d1 migrations apply DB --remote --config wrangler.local.jsonc
-npx wrangler deploy --config wrangler.local.jsonc
+node scripts/migrate.mjs private --remote --config wrangler.local.jsonc --deploy
 npx wrangler secret put API_TOKEN --config wrangler.local.jsonc
 ```
 
@@ -36,7 +41,10 @@ Manage the copy in your secret manager. Protected routes fail
 closed until a valid secret is configured. Repeat the migration and deploy
 commands on upgrades. D1 tracks applied migrations, so rerunning them against an
 up-to-date database is a no-op. Deployments that already have a bound D1 database
-in the active config can use `npm run deploy` for both steps.
+in the root config can use `npm run deploy` for both steps. If the button
+fails after provisioning, check the generated config and build account for
+the expected IDs, then rerun the build or use the CLI path above with those
+same resources.
 
 `TIMEZONE` is an IANA time zone for the read window and the default MCP weight
 date. It defaults to UTC. `ALLOWED_ORIGINS` is an optional comma-separated list

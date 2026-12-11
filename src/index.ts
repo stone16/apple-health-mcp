@@ -1,10 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
-import { baseFields, watchFields, today, windowRows, write, type Env } from "./db";
+import { today, windowRows, write, type Env } from "./db";
 import { InputError, parseIngest, WatchColumnError, type IngestTally } from "./ingest";
 import { handleMcp } from "./mcp";
 import { recordReceipt, syncStatus, type ReceiptError } from "./receipts";
+import { ingestErrorCode, ingestInput, latestResponse, mediaType, noStore, readBody } from "./http";
 
-const limit = 256 * 1024;
 const encoder = new TextEncoder();
 const error = (message: string, status: number, headers?: HeadersInit) =>
   Response.json({ ok: false, error: message }, { status, headers });
@@ -28,42 +28,6 @@ interface IngestDiagnostics {
   errorCode: IngestErrorCode | null;
 }
 
-const mediaType = (request: Request) => request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-
-function ingestErrorCode(cause: unknown): ReceiptError {
-  if (!(cause instanceof InputError)) return "internal_error";
-  switch (cause.message) {
-    case "body_too_large": return "body_too_large";
-    case "invalid_body":
-    case "invalid_json":
-    case "unsupported_content_type":
-    case "too_many_days": return cause.message;
-    default: return cause.message.startsWith("conflicting_") ? "conflicting_values" : "invalid_payload";
-  }
-}
-
-async function readBody(request: Request) {
-  if (Number(request.headers.get("content-length")) > limit) throw new InputError("body_too_large");
-  const reader = request.body?.getReader();
-  if (!reader) return { text: "", bytes: 0 };
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0;
-  let text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > limit) throw new InputError("body_too_large");
-      text += decoder.decode(value, { stream: true });
-    }
-    return { text: text + decoder.decode(), bytes };
-  } catch (cause) {
-    await reader.cancel().catch(() => {});
-    throw cause instanceof InputError ? cause : new InputError("invalid_body");
-  }
-}
-
 async function forward(url: string, written: number) {
   try {
     if (new URL(url).protocol !== "https:") return;
@@ -85,16 +49,9 @@ async function ingest(request: Request, env: Env, ctx: ExecutionContext, diagnos
   let code: ReceiptError | null = null;
   let response: Response;
   try {
-    const contentType = mediaType(request);
     const { text: body, bytes } = await readBody(request);
     if (diagnostics) diagnostics.bodyLength = bytes;
-    let input: unknown = body;
-    if (body.trim() && contentType === "application/json") {
-      try { input = JSON.parse(body); } catch { throw new InputError("invalid_json"); }
-      if (typeof input === "string") throw new InputError("invalid_payload");
-    } else if (body.trim() && contentType !== "text/plain") {
-      throw new InputError("unsupported_content_type");
-    }
+    const input = ingestInput(body, mediaType(request));
     const { days, warnings } = parseIngest(input, tally);
     parsed = days.length;
     if (diagnostics) diagnostics.parsedRows = parsed;
@@ -115,16 +72,26 @@ async function ingest(request: Request, env: Env, ctx: ExecutionContext, diagnos
 }
 
 async function protectedRoute(request: Request, url: URL, env: Env, ctx: ExecutionContext, diagnostics?: IngestDiagnostics) {
+  if (env.MODE !== undefined || env.HOSTED_DB !== undefined || !env.DB) return error("token_unconfigured", 500);
   const denied = await authenticate(request, env.API_TOKEN);
   if (denied) {
     if (diagnostics) diagnostics.errorCode = denied.status === 401 ? "unauthorized" : "token_unconfigured";
     return denied;
   }
+  if (!await env.DB.prepare(`SELECT 1 FROM pragma_table_info('daily_metrics')
+    WHERE name = 'date' AND pk = 1
+      AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'hosted_deployment')`).first()) {
+    return error("token_unconfigured", 500);
+  }
   if (url.pathname === "/mcp") {
     const origin = request.headers.get("Origin");
     const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map(value => value.trim()).filter(Boolean);
     if (origin !== null && !allowed.includes(origin)) return error("origin_forbidden", 403);
-    return handleMcp(request, env);
+    return handleMcp(request, {
+      today: () => today(env.TIMEZONE),
+      read: (end, days) => windowRows(env.DB, end, days),
+      write: days => write(env.DB, days),
+    });
   }
   if (request.method === "POST" && url.pathname === "/ingest") {
     return ingest(request, env, ctx, diagnostics);
@@ -137,13 +104,7 @@ async function protectedRoute(request: Request, url: URL, env: Env, ctx: Executi
     const days = Number(raw);
     if (!/^\d{1,2}$/.test(raw) || days < 1 || days > 90) return error("invalid_days", 400);
     const rows = await windowRows(env.DB, today(env.TIMEZONE), days);
-    if (url.pathname.endsWith(".json")) return Response.json({ days, rows });
-    const columns = ["date", ...baseFields, "updated_at", ...watchFields] as const;
-    const cell = (value: unknown) => String(value ?? "").replace(/[&<>|\\`*_!\[\]~]/g, char => `&#${char.charCodeAt(0)};`).replace(/[\r\n]+/g, " ");
-    const line = (values: unknown[]) => "| " + values.map(cell).join(" | ") + " |";
-    return new Response(["| " + columns.join(" | ") + " |", line(columns.map(() => "---")),
-      ...rows.map(row => line(columns.map(column => row[column])))].join("\n") + "\n",
-    { headers: { "Content-Type": "text/markdown; charset=utf-8", "X-Content-Type-Options": "nosniff" } });
+    return latestResponse(url.pathname, days, rows);
   }
   return error("not_found", 404);
 }
@@ -167,8 +128,6 @@ export default {
         : error("internal_error", 500);
     }
     if (diagnostics) console.log({ status: response.status, ...diagnostics });
-    const headers = new Headers(response.headers);
-    headers.set("Cache-Control", "no-store");
-    return new Response(response.body, { status: response.status, headers });
+    return noStore(response);
   },
 } satisfies ExportedHandler<Env>;

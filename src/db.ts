@@ -25,6 +25,8 @@ export type Day = { date: string } & Partial<Record<Field, number | string>>;
 export type Row = { date: string; updated_at: string } & Record<Field, number | string | null>;
 export interface Env {
   DB: D1Database;
+  HOSTED_DB?: unknown;
+  MODE?: unknown;
   API_TOKEN?: string;
   INGEST_DIAGNOSTICS?: string;
   TIMEZONE?: string;

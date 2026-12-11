@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "scripts": {
     "test": "vitest run && python3 -m unittest discover -s shortcut",
-    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "test:migrations": "node --test test/cli-migrations.mjs",
+    "deploy": "node scripts/migrate.mjs private --remote --config wrangler.jsonc --deploy",
     "check": "tsc --noEmit"
   },
   "license": "MIT",

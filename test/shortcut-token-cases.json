@@ -2,7 +2,8 @@
   "valid": [
     "0123456789abcdefghijklmnopqrstuv",
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ._~+/=-",
-    "synthetic-native-shortcuts-local-only-token"
+    "synthetic-native-shortcuts-local-only-token",
+    "ahm_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   ],
   "invalid": [
     "",

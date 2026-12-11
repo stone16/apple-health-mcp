@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "apple-health-mcp-hosted",
+  "main": "src/hosted.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+    "logs": {"enabled": false, "invocation_logs": false},
+    "traces": {"enabled": false}
+  },
+  "vars": {
+    "MODE": "anonymous_hosted",
+    "ISSUANCE_ENABLED": "false",
+    "RETENTION_DAYS": "30",
+    "IDLE_DAYS": "45",
+    "ISSUE_PER_DAY": "20",
+    "MAX_TENANTS": "100",
+    "TENANT_REQUESTS_PER_DAY": "60"
+  },
+  "d1_databases": [{
+    "binding": "HOSTED_DB",
+    "database_name": "apple-health-mcp-hosted",
+    "migrations_dir": "migrations-hosted",
+    "migrations_table": "d1_hosted_migrations"
+  }],
+  "ratelimits": [
+    {"name": "ISSUE_LIMIT", "namespace_id": "1", "simple": {"limit": 5, "period": 60}},
+    {"name": "AUTH_LIMIT", "namespace_id": "2", "simple": {"limit": 300, "period": 10}},
+    {"name": "TENANT_LIMIT", "namespace_id": "3", "simple": {"limit": 30, "period": 60}}
+  ],
+  "triggers": {"crons": ["17 * * * *"]}
+}
