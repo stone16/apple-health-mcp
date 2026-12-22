@@ -31,13 +31,16 @@ interface IngestDiagnostics {
 async function forward(url: string, written: number) {
   try {
     if (new URL(url).protocol !== "https:") return;
-    await fetch(url, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+    // At this compatibility date Workers refuse redirect: "error" before anything is sent.
+    const { ok, status } = await fetch(url, {
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ event: "health.ingested", written }),
     });
-  } catch {
-    // Forwarding is best-effort and the receiver URL can contain a credential.
+    if (!ok) console.warn({ event: "forward_failed", status });
+  } catch (cause) {
+    // Forwarding is best-effort. The receiver URL can contain a credential, so log only the error's name.
+    console.warn({ event: "forward_failed", error: cause instanceof Error ? cause.name : "unknown" });
   }
 }
 
