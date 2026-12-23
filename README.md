@@ -56,7 +56,10 @@ browser fetch has no CORS support.
 To enable optional forwarding, add a secret named `WEBHOOK_FORWARD_URL` with an
 HTTPS destination. After a successful ingest with at least one date to write,
 one best-effort POST sends `{"event":"health.ingested","written":1}` with the
-count for that request. Failures leave the D1 write intact.
+count for that request. Redirects are not followed. Failures leave the D1 write
+intact and log one `forward_failed` line with the status or error name, never the
+destination. Watch for it live with `npx wrangler tail`, adding
+`--config wrangler.local.jsonc` if you deployed with that file.
 
 ## Sync from an iPhone
 

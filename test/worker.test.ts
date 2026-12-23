@@ -230,6 +230,7 @@ it("only forwards a minimal event after a successful nonempty write", async () =
   let received: unknown;
   const send = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
     received = {
+      redirect: new Request(url, options).redirect, // the runtime throws here on options a real fetch would refuse
       url, body: JSON.parse(String(options?.body)), authorization: new Headers(options?.headers).get("Authorization"),
       steps: await bindings.DB.prepare("SELECT steps FROM daily_metrics WHERE date = ?").bind(sample).first("steps"),
     };
@@ -252,8 +253,29 @@ it("only forwards a minimal event after a successful nonempty write", async () =
   await waitOnExecutionContext(ctx);
   expect(send).toHaveBeenCalledTimes(1);
   expect(received).toEqual({
-    url: "https://hook.example/", body: { event: "health.ingested", written: 1 }, authorization: null, steps: 3,
+    redirect: "manual", url: "https://hook.example/", body: { event: "health.ingested", written: 1 }, authorization: null, steps: 3,
   });
+});
+
+it("logs a failed forward without the receiver URL", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const send = vi.spyOn(globalThis, "fetch");
+  for (const [answer, line] of [
+    [async () => new Response(null, { status: 204 })],
+    [async () => new Response(null, { status: 302, headers: { Location: "https://elsewhere.example/" } }), { event: "forward_failed", status: 302 }],
+    [async () => { throw new TypeError("https://hook.example/secret is unreachable"); }, { event: "forward_failed", error: "TypeError" }],
+  ]) {
+    send.mockClear().mockImplementation(answer);
+    warn.mockClear();
+    const ctx = createExecutionContext();
+    const response = await req("/ingest", {
+      method: "POST", body: JSON.stringify({ date: sample, steps: 3 }), headers: { ...auth, "content-type": "application/json" },
+    }, { WEBHOOK_FORWARD_URL: "https://hook.example/secret" }, ctx);
+    expect(response.status).toBe(200);
+    await waitOnExecutionContext(ctx);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls).toEqual(line ? [[line]] : []);
+  }
 });
 
 const legacy = "2025-11-25";
