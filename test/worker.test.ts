@@ -257,6 +257,37 @@ it("only forwards a minimal event after a successful nonempty write", async () =
   });
 });
 
+it("keeps writes independent of the configured forwarding destination", async () => {
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+  let steps = 0;
+  async function submit(url: string) {
+    const ctx = createExecutionContext();
+    const response = await req("/ingest", {
+      method: "POST", body: JSON.stringify({ date: sample, steps: ++steps }), headers: { ...auth, "content-type": "application/json" },
+    }, { WEBHOOK_FORWARD_URL: url }, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(response.status).toBe(200);
+    expect(await bindings.DB.prepare("SELECT steps FROM daily_metrics WHERE date = ?").bind(sample).first("steps")).toBe(steps);
+  }
+  for (const url of [
+    "invalid", "http://hook.example/", "https://169.254.169.254/latest/meta-data/",
+    ...["127.0.0.1", "localhost", "app.localhost.", "[::1]", "10.0.0.1", "metadata.google.internal",
+      "0.1.2.3", "100.64.0.1", "100.127.0.1", "172.16.0.1", "172.31.0.1", "192.168.0.1",
+      "[::]", "[fe80::1]", "[febf::1]", "[fc00::1]", "[fdff::1]", "[::ffff:192.0.2.1]"]
+      .map(host => `https://${host}/hook`),
+  ]) {
+    await submit(url);
+    expect(send, url).not.toHaveBeenCalled();
+  }
+  for (const url of ["https://hook.example/secret", "https://user:pass@hook.example/", "https://[2606:4700::1]/"]) {
+    await submit(url);
+    expect(send).toHaveBeenLastCalledWith(url, expect.objectContaining({
+      method: "POST", redirect: "manual", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event: "health.ingested", written: 1 }),
+    }));
+  }
+});
+
 it("logs a failed forward without the receiver URL", async () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const send = vi.spyOn(globalThis, "fetch");
