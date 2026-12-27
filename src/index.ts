@@ -50,7 +50,10 @@ function isAllowedForwardUrl(raw: string): boolean {
 }
 
 async function forward(url: string, written: number) {
-  if (!isAllowedForwardUrl(url)) return;
+  if (!isAllowedForwardUrl(url)) {
+    console.warn({ event: "forward_failed", error: "destination_not_allowed" });
+    return;
+  }
   try {
     // At this compatibility date Workers refuse redirect: "error" before anything is sent.
     const { ok, status } = await fetch(url, {

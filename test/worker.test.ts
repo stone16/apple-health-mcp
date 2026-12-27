@@ -259,6 +259,7 @@ it("only forwards a minimal event after a successful nonempty write", async () =
 
 it("keeps writes independent of the configured forwarding destination", async () => {
   const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   let steps = 0;
   async function submit(url: string) {
     const ctx = createExecutionContext();
@@ -270,7 +271,7 @@ it("keeps writes independent of the configured forwarding destination", async ()
     expect(await bindings.DB.prepare("SELECT steps FROM daily_metrics WHERE date = ?").bind(sample).first("steps")).toBe(steps);
   }
   for (const url of [
-    "invalid", "http://hook.example/", "https://169.254.169.254/latest/meta-data/",
+    "hook.example/secret", "https://user:pass@localhost/secret", "http://hook.example/", "https://169.254.169.254/latest/meta-data/",
     ...["127.0.0.1", "localhost", "app.localhost.", "[::1]", "10.0.0.1", "metadata.google.internal",
       "0.1.2.3", "100.64.0.1", "100.127.0.1", "172.16.0.1", "172.31.0.1", "192.168.0.1",
       "[::]", "[fe80::1]", "[febf::1]", "[fc00::1]", "[fdff::1]", "[::ffff:192.0.2.1]"]
@@ -278,6 +279,8 @@ it("keeps writes independent of the configured forwarding destination", async ()
   ]) {
     await submit(url);
     expect(send, url).not.toHaveBeenCalled();
+    expect(warn.mock.calls).toEqual([[{ event: "forward_failed", error: "destination_not_allowed" }]]);
+    warn.mockClear();
   }
   for (const url of ["https://hook.example/secret", "https://user:pass@hook.example/", "https://[2606:4700::1]/"]) {
     await submit(url);
