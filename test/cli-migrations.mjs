@@ -59,6 +59,23 @@ async function serve(t, config, persist, vars = []) {
   });
 }
 
+test("Wrangler timeout reports only the operation outcome", () => {
+  const stub = `
+    import child from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    child.spawnSync = (command, args, options) => ({
+      status: null, error: { code: options.timeout === 180_000 ? "ETIMEDOUT" : "EINVAL" },
+      stdout: "synthetic response", stderr: "synthetic config",
+    });
+    syncBuiltinESMExports();
+  `;
+  const result = run("--import", [`data:text/javascript,${encodeURIComponent(stub)}`, wrapper,
+    "private", ...local(privateConfig, tmpdir())]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim(), "Wrangler timed out before completing the requested operation.");
+});
+
 test("Wrangler preflight verifies isolation, zero wrong-target mutations, and repeatable local migrations", t => {
   const scratch = mkdtempSync(join(tmpdir(), "apple-health-mcp-cli-"));
   const fixtures = mkdtempSync(".cli-migrations-");

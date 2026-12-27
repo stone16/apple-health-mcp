@@ -28,9 +28,33 @@ interface IngestDiagnostics {
   errorCode: IngestErrorCode | null;
 }
 
-async function forward(url: string, written: number) {
+function isAllowedForwardUrl(raw: string): boolean {
+  let url: URL;
   try {
-    if (new URL(url).protocol !== "https:") return;
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) return false;
+  // URL canonicalizes IPv6 literals and normalizes IPv4 to dotted decimal.
+  if (host.startsWith("[")) {
+    return host !== "[::]" && host !== "[::1]" && !host.startsWith("[::ffff:")
+      && !/^\[(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):/.test(host);
+  }
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return true;
+  const [a, b] = host.split(".").map(Number);
+  return !(a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168));
+}
+
+async function forward(url: string, written: number) {
+  if (!isAllowedForwardUrl(url)) {
+    console.warn({ event: "forward_failed", error: "destination_not_allowed" });
+    return;
+  }
+  try {
     // At this compatibility date Workers refuse redirect: "error" before anything is sent.
     const { ok, status } = await fetch(url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
