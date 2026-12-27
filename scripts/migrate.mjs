@@ -22,9 +22,10 @@ function requireCondition(condition, message) {
 
 function run(args, env, capture = false) {
   const result = spawnSync(process.execPath, [wrangler, ...args], {
-    cwd: root, env, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
+    cwd: root, env, timeout: 180_000, encoding: "utf8", stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
   });
-  requireCondition(result.status === 0, "Wrangler did not complete the requested operation.");
+  requireCondition(result.error?.code !== "ETIMEDOUT", "Wrangler timed out before completing the requested operation.");
+  requireCondition(!result.error && !result.signal && result.status === 0, "Wrangler did not complete the requested operation.");
   return result.stdout;
 }
 
