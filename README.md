@@ -292,8 +292,8 @@ to interpret dates, units, missing values and trends.
 
 ## Local verification
 
-Run `npm ci`, `npm run check`, and `npm test`. Tests use synthetic fixtures,
-workerd and local D1. For local manual testing, apply
+Run `npm ci`, `npm run check`, `npm test`, and `npm run test:migrations`.
+Tests use synthetic fixtures, workerd and local D1. For local manual testing, apply
 `npx wrangler d1 migrations apply DB --local` before `npx wrangler dev`.
 Set a synthetic token in an ignored `.dev.vars` for that local run.
 Use `npx wrangler deploy --dry-run` to check the deployment bundle.
